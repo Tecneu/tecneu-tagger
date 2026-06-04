@@ -126,8 +126,11 @@ else:
 #     logging.debug("Ambiente: Desarrollo (sin encriptar)")
 
 # Ahora ya puedes leer variables de entorno en todo tu proyecto
-API_EMAIL = os.getenv("API_EMAIL", "")
-API_PASSWORD = os.getenv("API_PASSWORD", "")
+# Autenticación de SERVICIO por ENROLAMIENTO. El build solo trae una
+# "provisioning key" (PROVISION_KEY) que ÚNICAMENTE sirve para enrolar el
+# dispositivo; el backend le emite a cada máquina su propia API key individual
+# (ver device_auth.py). NO se usan credenciales de un usuario humano.
+PROVISION_KEY = os.getenv("PROVISION_KEY", "")
 API_BASE_URL = os.getenv("API_BASE_URL", "")
 
 LABEL_SIZES = [
@@ -137,4 +140,4 @@ LABEL_SIZES = [
     {"title": "5x2.5cm", "value": "5_x_2_5"},
 ]
 
-__all__ = ["MAX_DELAY", "BASE_ASSETS_PATH", "BASE_ENV_PATH", "LABEL_SIZES", "API_EMAIL", "API_PASSWORD", "API_BASE_URL"]
+__all__ = ["MAX_DELAY", "BASE_ASSETS_PATH", "BASE_ENV_PATH", "LABEL_SIZES", "PROVISION_KEY", "API_BASE_URL"]

@@ -1,61 +1,56 @@
 import logging
-import os
 
 import requests
-from PyQt5.QtCore import QSettings
 from requests.exceptions import RequestException, Timeout
 
-from config import API_BASE_URL, API_EMAIL, API_PASSWORD
+from config import API_BASE_URL
+from device_auth import DeviceAuth
 
 
 class HTTPInterceptor:
+    """Cliente HTTP del Tagger.
+
+    Autenticación por API key PROPIA del dispositivo (header `X-API-Key`). La key
+    se obtiene por ENROLAMIENTO automático en el primer arranque (ver
+    `device_auth.DeviceAuth`): el build solo trae una *provisioning key* que
+    únicamente sirve para enrolar, y cada máquina recibe su credencial
+    individual, revocable de forma independiente. La app NO usa credenciales de
+    un usuario humano (email/contraseña) ni sesiones.
+    """
+
     def __init__(self):
-        self.settings = QSettings("Tecneu", "TecneuTagger")  # Configuración de QSettings
         self.base_url = API_BASE_URL
-        # self.access_token = None
-        self.access_token = self.settings.value("access_token", None)  # Intentar recuperar el token existente
+        self.device_auth = DeviceAuth(base_url=API_BASE_URL)
+        self.api_key = self.device_auth.get_api_key()
         self.max_retries = 3
-        self.timeout = 2.5  # Timeout en segundos
+        self.timeout = 2.5  # segundos
 
-        # Log de la configuración inicial
-        # logging.debug(f"API Base URL: {self.base_url}")
-        # logging.debug(f"API Email: {API_EMAIL}")
         print(f"API Base URL: {self.base_url}")
-
-    def login(self):
-        """Realiza login para obtener un nuevo access_token."""
-        login_url = f"{self.base_url}/auth/login"
-        try:
-            response = requests.post(
-                login_url,
-                json={"email": API_EMAIL, "password": API_PASSWORD},
-                timeout=self.timeout,
-            )
-
-            if response.status_code == 200:
-                self.access_token = response.json().get("access_token")
-                self.settings.setValue("access_token", self.access_token)  # Guardar el nuevo token en QSettings
-                print("Login exitoso. Nuevo token obtenido.")
-                # logging.info(f"Login exitoso. Access_token: {self.access_token}")
-                # print(self.access_token)
-                return True
-            else:
-                logging.warning(f"Error en login: {response.status_code} - {response.text}")
-                print(f"Error en login: {response.status_code} - {response.text}")
-        except (RequestException, Timeout) as e:
-            logging.error(f"Error al realizar login: {e}")
-            print(f"Error al realizar login: {e}")
-        return False
+        if not self.api_key:
+            logging.warning("Sin API key de dispositivo (enrolamiento pendiente o fallido).")
+            print("ADVERTENCIA: dispositivo sin enrolar; revisa PROVISION_KEY / conexión.")
 
     def request(self, method, endpoint, params=None, data=None):
-        """Realiza una solicitud HTTP con manejo de errores e intentos de reintento."""
+        """Petición HTTP autenticada con la API key del dispositivo.
+
+        - Reintenta ante timeouts y 5xx (transitorios).
+        - Ante 401/403 (key inválida/revocada) intenta re-enrolar UNA vez; si aun
+          así falla, no reintenta más (requiere intervención).
+        - 2xx/4xx se devuelven tal cual; el caller decide.
+        """
         url = f"{self.base_url}{endpoint}"
         retries = 0
-        login_attempts = 0
+        reenrolled = False
 
         while retries < self.max_retries:
-            headers = {"Authorization": f"Bearer {self.access_token}"}  # Actualiza el token en cada intento
+            if not self.api_key:
+                self.api_key = self.device_auth.get_api_key()
+                if not self.api_key:
+                    logging.error("No se pudo obtener la API key del dispositivo.")
+                    print("No se pudo obtener la API key del dispositivo.")
+                    return None
 
+            headers = {"X-API-Key": self.api_key}
             try:
                 response = requests.request(
                     method,
@@ -66,34 +61,24 @@ class HTTPInterceptor:
                     timeout=self.timeout,
                 )
 
-                # print(f"""
-                #     {method},
-                #     {url},
-                #     {headers},
-                #     {params},
-                #     {data},
-                #     {self.timeout}""")
-                # print(response)
-
-                if response.status_code == 401:
-                    # Intentar renovar token una vez
-                    if login_attempts < 1:
-                        # logging.info("Token expirado. Intentando renovar.")
-                        print("Token expirado. Intentando renovar.")
-                        if self.login():
-                            login_attempts += 1
+                if response.status_code in (401, 403):
+                    if not reenrolled:
+                        reenrolled = True
+                        logging.warning(f"Auth {response.status_code}; re-enrolando dispositivo…")
+                        print(f"Auth {response.status_code}; re-enrolando dispositivo…")
+                        self.api_key = self.device_auth.reenroll()
+                        if self.api_key:
                             continue
-                    logging.error("Error: No se pudo renovar el token.")
-                    print("Error: No se pudo renovar el token.")
-                    break
+                    logging.error(f"Auth de dispositivo fallida ({response.status_code}) en {url}: {response.text}")
+                    print(f"Auth de dispositivo fallida ({response.status_code}): {response.text}")
+                    return None
 
-                elif 400 <= response.status_code < 500 or response.status_code >= 500:
+                if response.status_code >= 500:
                     retries += 1
                     logging.warning(f"Error HTTP {response.status_code}: Reintentando ({retries}/{self.max_retries})")
                     print(f"Error HTTP {response.status_code}: Reintentando ({retries}/{self.max_retries})")
                     continue
 
-                # Respuesta exitosa
                 return response
 
             except Timeout:
@@ -101,9 +86,10 @@ class HTTPInterceptor:
                 logging.warning(f"Timeout alcanzado: Reintentando ({retries}/{self.max_retries})")
                 print(f"Timeout alcanzado: Reintentando ({retries}/{self.max_retries})")
             except RequestException as e:
+                logging.error(f"Error en la petición: {e}")
                 print(f"Error en la petición: {e}")
                 break
 
-        logging.error(f"Error: La solicitud a {url} falló después de {self.max_retries} intentos.")
-        print(f"Error: La solicitud a {url} falló después de {self.max_retries} intentos.")
+        logging.error(f"La solicitud a {url} falló después de {self.max_retries} intentos.")
+        print(f"La solicitud a {url} falló después de {self.max_retries} intentos.")
         return None
