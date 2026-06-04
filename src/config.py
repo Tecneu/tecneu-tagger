@@ -5,7 +5,7 @@ import ctypes.wintypes
 import logging
 import os
 import sys
-import tempfile
+from io import StringIO
 from pathlib import Path
 
 from cryptography.fernet import Fernet
@@ -100,15 +100,14 @@ if getattr(sys, "frozen", False):
 
     try:
         decrypted_content = decrypt_env_file(str(ENV_FILE), ENV_PASSWORD)
-        # Escribir el contenido desencriptado en un archivo temporal.
-        temp_env_file = tempfile.NamedTemporaryFile(mode="w", delete=False, suffix=".tmp")
-        temp_env_file.write(decrypted_content)
-        temp_env_file.close()
-        env_to_load = Path(temp_env_file.name)
-        # logging.debug(f"Archivo .env desencriptado temporal: {env_to_load}")
-        load_dotenv(env_to_load)
+        # Cargar el .env desde el string desencriptado EN MEMORIA (sin archivo
+        # temporal). Evita el bug en Windows donde escribir el .tmp en la
+        # codificación del sistema (cp1252) fallaba con caracteres no-ASCII
+        # (p. ej. "→") y dejaba el env SIN cargar (API_BASE_URL vacío). Además
+        # no deja los secretos desencriptados en un archivo temporal en disco.
+        load_dotenv(stream=StringIO(decrypted_content))
     except Exception as e:
-        logging.error(f"Error al desencriptar el archivo .env: {e}")
+        logging.error(f"Error al cargar el .env de producción: {e}")
 else:
     # Estamos corriendo como script normal => desarrollo
     # De lo contrario, usa la ruta relativa desde el archivo de script
