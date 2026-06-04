@@ -14,7 +14,7 @@
 ; Contraseña del instalador (protege el instalable). Se puede sobreescribir al
 ; compilar sin tocar este archivo:  ISCC.exe /DInstallPassword="otra-clave" InnoSetup.iss
 #ifndef InstallPassword
-  #define InstallPassword "bI5alComo0Te"
+  #define InstallPassword "TECEJ135"
 #endif
 
 [Setup]
