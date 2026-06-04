@@ -665,6 +665,15 @@ class MainWindow(QWidget):
             self.search_bar.clear()
 
     def execute_search(self, custom_search_text=None, copies_str="0"):
+        # Difiere la búsqueda al loop de eventos para NO ejecutarla dentro del
+        # manejo de un mensaje de input síncrono de Windows. Dispararla con Enter
+        # corría código que hace llamadas COM (QtMultimedia / red) en ese
+        # contexto, lanzando RPC_E_CANTCALLOUT_ININPUTSYNCCALL (0x8001010d) y
+        # cerrando la app. Con singleShot(0) corre justo después, ya fuera del
+        # input. (Disparada por timer no crashea; por tecla, sí.)
+        QTimer.singleShot(0, lambda: self._execute_search_impl(custom_search_text, copies_str))
+
+    def _execute_search_impl(self, custom_search_text=None, copies_str="0"):
         """Executes a search using the text from the search bar."""
         search_text = custom_search_text or self.search_bar.text().strip()
         if not search_text and not custom_search_text:
