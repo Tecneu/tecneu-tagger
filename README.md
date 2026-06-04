@@ -124,20 +124,52 @@ pipenv run typecheck                      # mypy
 
 ---
 
-## 📦 Build (.exe) + instalador
+## 🏭 Crear la app de PRODUCCIÓN (paso a paso)
 
-1. **Re-encriptar el `.env` de producción** (el `.exe` lee solo el `.enc`):
-   - Pon la `PROVISION_KEY` de **producción** en `env/.env.production`.
-   - Desde `src/`:
-     ```bash
-     python -c "from encrypt_env import encrypt_file; encrypt_file('../env/.env.production', '../env/.env.production.enc', 'O6^A=G9mY0')"
-     ```
-2. **Crear ejecutable** (genera `dist/main.exe`):
-   ```bash
-   pyinstaller main.spec
+Todo el empaquetado está automatizado en [`build-prod.ps1`](build-prod.ps1) — el análogo del
+`deploy.ps1` del backend. En **un comando** encripta el env, arma el `.exe` y compila el
+instalador protegido por contraseña, **sin abrir la UI de Inno Setup**.
+
+### Requisitos (una sola vez)
+- [Inno Setup 6](https://jrsoftware.org/isdl.php) instalado.
+- `pipenv install` hecho (ver "Pipenv" arriba).
+
+### A) Configurar producción (una sola vez)
+1. **Emitir la provisioning key de PRODUCCIÓN.** Es **distinta** a la de dev: vive en la BD de
+   producción (Atlas), no en la local. Desde el repo **TecneuAPI**, con tu IP en el whitelist de Atlas:
+   ```powershell
+   $env:APP_ENV='production'; npx ts-node src/scripts/manage-service-client.ts create --kind provisioning --name "Tecneu Tagger" --scopes devices.enroll --grantable-scopes mercadolibre.items.read
    ```
-3. **Crear instalador**: abre [`InnoSetup.iss`](InnoSetup.iss) con
-   [Inno Setup Compiler](https://jrsoftware.org/isdl.php) y compila.
+   Copia el secreto `tcn_pk_…` (se muestra una sola vez).
+2. **Ponerla en `env/.env.production`** (este archivo NO se commitea):
+   ```dotenv
+   PROVISION_KEY=tcn_pk_...
+   API_BASE_URL=https://api.tecneu.com
+   ```
+   PyInstaller la **encripta** dentro del `.exe`; el texto plano nunca se distribuye.
+3. (Opcional) Cambia la **contraseña del instalador** en `InnoSetup.iss` → `#define InstallPassword`
+   (o al compilar: `ISCC.exe /DInstallPassword="otra-clave" InnoSetup.iss`).
+
+### B) Generar el instalable (cada vez)
+```powershell
+cd C:\ruta\a\TecneuTagger
+powershell -ExecutionPolicy Bypass -File build-prod.ps1
+```
+Resultado: **`Output\TTaggerSetup.exe`** (protegido por contraseña; trae la PROVISION_KEY de prod cifrada).
+
+### C) Instalar en una computadora de la flota
+1. Copia `TTaggerSetup.exe` a la PC y ejecútalo.
+2. Ingresa la **contraseña de instalación** → instala.
+3. **En el primer arranque la app se enrola sola** (la provision key obtiene su API key de
+   dispositivo propia) y queda lista. No hay que configurar nada por máquina.
+
+### D) Subir versión / actualizar
+- Cambia `#define MyAppVersion` en `InnoSetup.iss`.
+- Vuelve a correr `build-prod.ps1` y redistribuye el nuevo `TTaggerSetup.exe`.
+
+### Gestionar la flota
+Las máquinas enroladas aparecen en el Admin Portal → **Tecneu → Flota / Dispositivos**
+(hostname, último uso, y **revocar** la credencial de un equipo dado de baja o perdido).
 
 ---
 
