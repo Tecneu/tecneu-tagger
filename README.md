@@ -5,6 +5,11 @@ Busca un producto de Mercado Libre por su **código de barras / `inventory_id`**
 contra la API de Tecneu (**TecneuAPI**), obtiene el ZPL de la etiqueta + imágenes
 + relaciones, y lo envía a la impresora.
 
+Desde **F-FULL-OPS (W3)** la app además está **integrada al Registro de envíos
+Full** nativo: al escanear muestra el plan de la fila del registro abierto y, al
+imprimir, registra el etiquetado (cartón + cantidad + operador) directamente en
+el registro. Ver [Registro Full](#-integración-con-el-registro-de-envíos-full).
+
 > **Autenticación (importante):** la app se identifica con su **propia API key de
 > servicio** — **NO** usa usuario/contraseña. En el primer arranque se *enrola*
 > usando una *provisioning key* embebida y obtiene su credencial de dispositivo.
@@ -31,13 +36,21 @@ La app **no funciona sin el backend**. En el repo **TecneuAPI**:
    ```bash
    npm run dev
    ```
-2. Crea **una** *provisioning key* para el Tagger (solo la primera vez por entorno):
+2. Crea **una** *provisioning key* para el Tagger (solo la primera vez por entorno).
+   Desde F-FULL-OPS los scopes otorgables incluyen los del **registro Full**:
    ```bash
    npx ts-node src/scripts/manage-service-client.ts create \
      --kind provisioning --name "Tecneu Tagger (dev)" \
-     --scopes devices.enroll --grantable-scopes mercadolibre.items.read
+     --scopes devices.enroll \
+     --grantable-scopes "mercadolibre.items.read,full_registry.read,full_registry.write"
    ```
    Copia el secreto `tcn_pk_…` que imprime (se muestra **una sola vez**).
+
+   > Si la provisioning key existente NO trae los scopes `full_registry.*`, la
+   > app sigue funcionando para imprimir; la franja del registro quedará en
+   > «sin conexión» (la auth de servicio no alcanza). Emite una provisioning
+   > key nueva con los 3 scopes y borra la `device_api_key` local para
+   > re-enrolar (ver Reset local).
 
 ### Paso 1 — pyenv-win + Python 3.12.1
 
@@ -112,6 +125,75 @@ registro en `HKCU\Software\Tecneu\TecneuTagger`.
 
 ---
 
+## 📦 Integración con el Registro de envíos Full
+
+Desde **F-FULL-OPS (W3 · F-TAGGER)** la app habla con el módulo nativo
+«Registro de envíos Full» de TecneuAPI (el reemplazo del Excel de Full):
+
+### Qué hace
+
+- **Al escanear/pegar un código** (inventory_id o ZPL — la app extrae el
+  código), además de la ficha consulta
+  `GET /mercadolibre/full-registries/service/lookup?inventory_id=` y muestra la
+  **franja del registro**: nombre del registro abierto, la(s) fila(s) del
+  código con su plan (cantidad a enviar, estado, quién surtió, problemas
+  abiertos) y los **cartones asignados con su color real** del catálogo. Si el
+  código tiene varias líneas (recolectas parciales), hay **selector de fila**.
+- **Al iniciar una impresión**, con la impresión YA corriendo, se abre el
+  **diálogo de cartón**: cartón(es) con color + unidades (multi-caja nativo),
+  operador (persistente, con recientes) y el número de impresiones. Al
+  aceptar se manda `POST /mercadolibre/full-registries/service/labeled`
+  → la fila queda **etiquetada + encajada** en el registro, sellada con el
+  dispositivo y el operador. «Omitir» siempre está disponible.
+- **La impresión NUNCA se bloquea por el registro**: sin conexión, el
+  etiquetado queda en una **cola visible** (aviso ámbar bajo el contador) que
+  se reenvía sola cada 30 s y **sobrevive reinicios** de la app (QSettings).
+  Los rechazos definitivos del API (fila ya confirmada, registro cerrado,
+  fila movida por otro colaborador) se muestran con su mensaje humano y NO se
+  reintentan.
+- **Panel de datos de publicación**: título completo, estado (chip de color),
+  variante, resumen de relaciones y ubicaciones formateadas.
+- **Historial de la sesión** (`Ctrl+J`): hora, código, producto, copias,
+  cartones y estado del envío al registro de cada impresión.
+
+### Estados de la fila (máquina del registro)
+
+`Pendiente de surtir → Surtida → En caja → Confirmada` (+ `Sacada del envío`).
+El Tagger etiqueta filas **surtidas o en caja**; sobre una fila pendiente el
+API responde `409 INVALID_STATE` y la app lo explica (se permite intentar —
+el servidor es la autoridad). Re-imprimir una fila ya encajada ofrece
+«mantener lo ya encajado» (suma impresiones sin tocar cartones).
+
+### Scopes y credenciales
+
+La misma **API key de dispositivo** del enrolamiento cubre todo; la
+provisioning key debe otorgar: `mercadolibre.items.read`,
+`full_registry.read`, `full_registry.write` (ver Paso 0). No hay variables de
+entorno nuevas: siguen siendo solo `PROVISION_KEY` y `API_BASE_URL`.
+
+### Atajos de teclado
+
+| Atajo | Acción |
+| --- | --- |
+| `Ctrl+F` | Foco a la barra de búsqueda (listo para escanear) |
+| `Ctrl+J` | Historial de impresiones de la sesión |
+| `Ctrl+H` | Mostrar/ocultar carrusel y relaciones |
+| `Ctrl+G` | Quitar foco |
+
+### Smoke real contra dev
+
+```powershell
+$env:SMOKE_EMAIL='usuario@tecneu.com'; $env:SMOKE_PASSWORD='...'
+.venv\Scripts\python.exe tests\smoke_dev_full_registry.py
+```
+
+Enrola el dispositivo, hace lookup de un código real del registro abierto,
+crea una fila de prueba, la surte, la etiqueta vía el endpoint del Tagger,
+verifica el 409 humano y **revierte todo** (filas de prueba a `removed` con
+motivo).
+
+---
+
 ## 🧪 Tests, formato y calidad
 
 ```bash
@@ -181,14 +263,19 @@ src/
   config.py               # carga env (.env.development | .env.production.enc), rutas, constantes
   device_auth.py          # enrolamiento + API key de dispositivo (QSettings)
   encrypt_env.py          # encripta env/.env.production -> .enc
+  full_registry.py        # F-FULL-OPS: parseo del lookup + cola de labeled con reintentos
   api/
-    http_interceptor.py   # cliente HTTP con X-API-Key (+ re-enrolar en 401/403)
-    endpoints.py          # GET /mercadolibre/items/{inventory_id}
+    http_interceptor.py   # cliente HTTP con X-API-Key (+ re-enrolar en 401/403, con cooldown)
+    endpoints.py          # GET /mercadolibre/items/{id} + lookup/labeled del registro Full
   ui/                     # ventana principal y widgets
-  workers/                # tareas en segundo plano (búsqueda / ZPL)
+    full_registry_panel.py    # franja del registro (plan, selector de fila, chips de cartón)
+    carton_dialog.py          # diálogo de cartón al imprimir (multi-caja + operador)
+    item_info_panel.py        # datos de la publicación (título, estado, variante, ubicaciones)
+    session_history_window.py # historial de impresiones de la sesión (Ctrl+J)
+  workers/                # tareas en segundo plano (búsqueda / ZPL / lookup del registro)
   utils/, custom_widgets/ # helpers de UI
 env/                      # .env.* (gitignored) — PROVISION_KEY, API_BASE_URL
-assets/, hooks/, tests/
+assets/, hooks/, tests/   # tests: pytest + smoke_dev_full_registry.py (manual, dev real)
 main.spec, InnoSetup.iss  # build del .exe / instalador
 ```
 
