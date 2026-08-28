@@ -1,4 +1,21 @@
+from typing import Any, Optional, Tuple
+
 from .http_interceptor import HTTPInterceptor
+
+# Resultado estándar de los endpoints del registro Full:
+#   (status_code, body) — status_code None = fallo de transporte (sin conexión,
+#   timeout agotado o auth de dispositivo irrecuperable); body es el JSON de la
+#   respuesta (o None si no lo hubo / no parseó).
+RegistryResponse = Tuple[Optional[int], Optional[Any]]
+
+
+def _to_registry_response(response) -> RegistryResponse:
+    if response is None:
+        return None, None
+    try:
+        return response.status_code, response.json()
+    except ValueError:
+        return response.status_code, None
 
 
 class APIEndpoints:
@@ -22,6 +39,43 @@ class APIEndpoints:
         if response and response.status_code == 200:
             return response.json()
         return None
+
+    # ------------------------------------------------------------------
+    # F-FULL-OPS — Registro nativo de envíos Full (scope full_registry.*)
+    # ------------------------------------------------------------------
+
+    def get_full_registry_lookup(self, inventory_id: str) -> RegistryResponse:
+        """Consulta la(s) fila(s) del registro Full ABIERTO para un código.
+
+        GET /mercadolibre/full-registries/service/lookup?inventory_id=
+        (scope `full_registry.read`). El body de éxito trae `registry`, `rows`,
+        `cartons_in_use` y `carton_colors`; los errores viajan como
+        `{err: {msg, code}}` (p. ej. NO_OPEN_REGISTRY, AMBIGUOUS_REGISTRY).
+        """
+        response = self.interceptor.request(
+            "GET",
+            "/mercadolibre/full-registries/service/lookup",
+            params={"inventory_id": inventory_id},
+        )
+        return _to_registry_response(response)
+
+    def post_full_registry_labeled(self, payload: dict) -> RegistryResponse:
+        """Marca una fila del registro como etiquetada+encajada AL IMPRIMIR.
+
+        POST /mercadolibre/full-registries/service/labeled (scope
+        `full_registry.write`). Payload: `{registry_item_id, carton | cartons:
+        [{carton, qty}], qty?, prints?, operator_name?}`. Sin reintento ante
+        timeout: la escritura pudo haberse aplicado y reintentar la duplicaría
+        (la cola de reintentos de `full_registry.py` decide con criterio).
+        """
+        response = self.interceptor.request(
+            "POST",
+            "/mercadolibre/full-registries/service/labeled",
+            data=payload,
+            timeout=8.0,
+            retry_on_timeout=False,
+        )
+        return _to_registry_response(response)
 
     # def create_item(self, data):
     #     """Example of a POST request to create a new item.
