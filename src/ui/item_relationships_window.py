@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import QAbstractItemView, QApplication, QHBoxLayout, QHeade
 
 from config import BASE_ASSETS_PATH
 from custom_widgets.hover_zoom_window import HoverZoomWindow
+from custom_widgets.image_carousel import ImageCarousel
 from utils import show_temporary_message
 
 from .custom_widgets import CustomTableWidget
@@ -209,16 +210,16 @@ class ItemRelationshipsWindow(QWidget):
 
     def _configure_geometry(self, parent_geometry):
         """
-        Posiciona la ventana "justo debajo" del carrusel,
-        recordando que el carrusel mide 150px de alto.
+        Posiciona la ventana "justo debajo" del carrusel, usando la altura REAL
+        del carrusel (ImageCarousel.CAROUSEL_HEIGHT) en vez de un número mágico.
 
         De modo que:
           y = parent_geometry.y() + parent_geometry.height() (ventana principal)
-            + 150 (carrusel)
+            + altura del carrusel
         """
         self.setGeometryWithBackground(
             x=parent_geometry.x(),
-            y=parent_geometry.y() + parent_geometry.height() + 150,
+            y=parent_geometry.y() + parent_geometry.height() + ImageCarousel.CAROUSEL_HEIGHT,
             width=parent_geometry.width(),
             height=self.height(),  # Usamos la altura actual fija
             background_color="#000000",  # Negro
