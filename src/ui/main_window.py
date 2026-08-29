@@ -11,6 +11,7 @@ from PyQt5.QtMultimedia import QMediaContent, QMediaPlayer
 from PyQt5.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
@@ -29,16 +30,31 @@ from PyQt5.QtWidgets import (
 )
 
 from api.endpoints import APIEndpoints
-from config import BASE_ASSETS_PATH, LABEL_SIZES, MAX_DELAY
+from config import APP_VERSION, BASE_ASSETS_PATH, LABEL_SIZES, MAX_DELAY
 from custom_widgets import ImageCarousel
+from diagnostics import install_log_buffer
 from font_config import FontManager
+from full_registry import INVENTORY_ID_RE, LabeledDispatcher, parse_pending_response
+from metrics import ActivityTracker, format_metrics_line, format_registry_line, parse_summary_response, parse_totals_cache
 from print_thread import PrintThread
 from utils import GlobalKeyEventFilter, OverlayMessage, list_printers_to_json, show_message_overlay
+from workers.api_call_worker import ApiCallWorker
+from workers.full_registry_lookup_worker import FullRegistryLookupWorker
+from workers.health_check_worker import HealthCheckWorker
 from workers.search_by_zpl_worker import ZplWorker
 from workers.search_worker import SearchWorker
 
+from .carton_dialog import CartonDialog
 from .custom_widgets import CustomComboBox, CustomSearchBar, CustomTextEdit, SpinBoxWidget, ToggleSwitch, TransparentOverlayFrame
+from .dashboard_strip import DashboardStrip
+from .full_registry_panel import FullRegistryPanel
+from .global_search_window import GlobalSearchWindow, parse_search_response
+from .health_window import HealthWindow
+from .item_info_panel import ItemInfoPanel
 from .item_relationships_window import ItemRelationshipsWindow
+from .pending_rows_window import PendingRowsWindow
+from .session_history_window import SessionHistoryWindow
+from .shortcuts_dialog import ShortcutsDialog
 from .zpl_preview import LabelViewer
 
 user32 = ctypes.windll.user32
@@ -92,6 +108,11 @@ class MainWindow(QWidget):
         self.latest_item_data = None
         self.last_inventory_id = None
 
+        # F-FULL-OPS — estado de la integración con el registro Full
+        self.current_scan_code = None  # último inventory_id consultado al registro
+        self.current_lookup = None  # RegistryLookup vigente (o None)
+        self._history_by_dispatch = {}  # entrada de cola → renglón del historial
+
         self.print_thread = None
         self.selected_printer_name = None  # Inicializa la variable para almacenar el nombre de la impresora seleccionada
         self.is_paused = False  # Inicializa un atributo para llevar el seguimiento del estado de pausa
@@ -132,6 +153,82 @@ class MainWindow(QWidget):
         self.shortcut_clear_focus = QShortcut(QKeySequence("Ctrl+G"), self)
         self.shortcut_clear_focus.setContext(Qt.ApplicationShortcut)
         self.shortcut_clear_focus.activated.connect(self.clear_focus)
+
+        # Ctrl+F: foco directo a la barra de búsqueda (listo para escanear)
+        self.shortcut_focus_search = QShortcut(QKeySequence("Ctrl+F"), self)
+        self.shortcut_focus_search.setContext(Qt.ApplicationShortcut)
+        self.shortcut_focus_search.activated.connect(self.focus_search_bar)
+
+        # Ctrl+J: historial de impresiones de la sesión
+        self.shortcut_history = QShortcut(QKeySequence("Ctrl+J"), self)
+        self.shortcut_history.setContext(Qt.ApplicationShortcut)
+        self.shortcut_history.activated.connect(lambda: self.history_window.toggle())
+
+        # Ctrl+D: estado del sistema (salud + bitácora)
+        self.shortcut_health = QShortcut(QKeySequence("Ctrl+D"), self)
+        self.shortcut_health.setContext(Qt.ApplicationShortcut)
+        self.shortcut_health.activated.connect(lambda: self.health_window.toggle())
+
+        # Ctrl+R: reimprimir lo último impreso
+        self.shortcut_reprint = QShortcut(QKeySequence("Ctrl+R"), self)
+        self.shortcut_reprint.setContext(Qt.ApplicationShortcut)
+        self.shortcut_reprint.activated.connect(self.reprint_last)
+
+        # Ctrl+P: pendientes del registro Full abierto
+        self.shortcut_pending = QShortcut(QKeySequence("Ctrl+P"), self)
+        self.shortcut_pending.setContext(Qt.ApplicationShortcut)
+        self.shortcut_pending.activated.connect(lambda: self.pending_window.toggle())
+
+        # Ctrl+B: búsqueda global de publicaciones
+        self.shortcut_search_global = QShortcut(QKeySequence("Ctrl+B"), self)
+        self.shortcut_search_global.setContext(Qt.ApplicationShortcut)
+        self.shortcut_search_global.activated.connect(lambda: self.search_window.toggle())
+
+        # F1: atajos de teclado documentados
+        self.shortcut_help = QShortcut(QKeySequence("F1"), self)
+        self.shortcut_help.setContext(Qt.ApplicationShortcut)
+        self.shortcut_help.activated.connect(lambda: self.shortcuts_dialog.toggle())
+
+        # F-TAGGER-POT — self-test al arrancar + chequeo periódico ligero.
+        # Todo corre en el pool: el hilo de UI y el de impresión no se tocan.
+        self._health_in_flight = False
+        self._selftest_pending = True  # el PRIMER reporte avisa problemas en el status
+        self.health_timer = QTimer(self)
+        self.health_timer.setInterval(60_000)
+        self.health_timer.timeout.connect(self.run_health_check)
+        self.health_timer.start()
+        QTimer.singleShot(800, self.run_health_check)
+
+        # F-TAGGER-POT — indicadores de productividad y progreso del registro.
+        self.activity = ActivityTracker(settings=self.settings)
+        self.registry_progress = None  # RegistryProgress vigente (o None)
+        self._job_prev_remaining = None  # etiquetas restantes del trabajo en curso
+        self._job_registry = (None, None)  # (registry_id, nombre) del trabajo en curso
+        # Sondeo del resumen del registro (contrato propuesto): si el API aún
+        # no lo publica, el primer intento lo detecta y el timer se apaga solo.
+        self._summary_available = None  # None = sin probar, True/False tras el primer intento
+        self._summary_in_flight = False
+        self.summary_timer = QTimer(self)
+        self.summary_timer.setInterval(60_000)
+        self.summary_timer.timeout.connect(self.poll_registry_summary)
+        self.summary_timer.start()
+        QTimer.singleShot(2_000, self.poll_registry_summary)
+        # Refresco silencioso del lookup del código en pantalla (otro
+        # colaborador pudo surtir/confirmar la fila mientras tanto).
+        self.lookup_poll_timer = QTimer(self)
+        self.lookup_poll_timer.setInterval(60_000)
+        self.lookup_poll_timer.timeout.connect(self.poll_current_lookup)
+        self.lookup_poll_timer.start()
+        self.refresh_dashboard_metrics()
+
+        # F-FULL-OPS — cola de envío del etiquetado al registro (con reintentos;
+        # persiste en QSettings: lo pendiente sobrevive reinicios de la app).
+        self.labeled_dispatcher = LabeledDispatcher(self.api, settings=self.settings, parent=self, threadpool=self.threadpool)
+        self.labeled_dispatcher.queue_changed.connect(self.handle_labeled_queue_changed)
+        self.labeled_dispatcher.delivered.connect(self.handle_labeled_delivered)
+        self.labeled_dispatcher.failed.connect(self.handle_labeled_failed)
+        self.labeled_dispatcher.retry_scheduled.connect(self.handle_labeled_retry_scheduled)
+        self.handle_labeled_queue_changed(self.labeled_dispatcher.pending_count())
 
     def apply_new_delay(self):
         # Aplica el nuevo delay al hilo de impresión
@@ -442,6 +539,28 @@ class MainWindow(QWidget):
         self.status_label.setStyleSheet("color: #F27405; font-size: 17px;")
         control_layout.addWidget(self.status_label)
 
+        # F-FULL-OPS — aviso VISIBLE de etiquetados en cola (sin conexión):
+        # la impresión nunca espera al registro; lo pendiente se reenvía solo.
+        self.queue_frame = QFrame()
+        self.queue_frame.setStyleSheet(
+            """
+            QFrame { background-color: #FDF6EC; border: 1px solid #EACB8F; border-radius: 6px; }
+            QLabel { border: none; background-color: transparent; color: #B26A00; font-size: 9pt; }
+            """
+        )
+        queue_layout = QHBoxLayout(self.queue_frame)
+        queue_layout.setContentsMargins(8, 3, 8, 3)
+        queue_layout.setSpacing(8)
+        self.queue_label = QLabel("")
+        queue_layout.addWidget(self.queue_label, stretch=1)
+        self.queue_retry_button = QPushButton("Reenviar ahora")
+        self.queue_retry_button.setFixedHeight(22)
+        self.queue_retry_button.setStyleSheet("QPushButton {padding: 1px 10px; font-size: 8pt;}")
+        self.queue_retry_button.clicked.connect(lambda: self.labeled_dispatcher.flush())
+        queue_layout.addWidget(self.queue_retry_button)
+        self.queue_frame.hide()
+        control_layout.addWidget(self.queue_frame)
+
         # Layout para QTextEdit y el botón de borrar
         zpl_layout = QVBoxLayout()
 
@@ -520,6 +639,17 @@ class MainWindow(QWidget):
         search_layout.addWidget(self.label_size_selector)
 
         zpl_layout.addLayout(search_layout)
+
+        # F-FULL-OPS — panel de datos de la publicación escaneada (título
+        # completo, estado, variante, relaciones y ubicaciones).
+        self.item_info_panel = ItemInfoPanel()
+        zpl_layout.addWidget(self.item_info_panel)
+
+        # F-FULL-OPS — franja del registro Full: plan de la fila al escanear,
+        # selector cuando el código tiene varias líneas y errores humanos.
+        self.registry_panel = FullRegistryPanel()
+        self.registry_panel.retry_requested.connect(lambda code: self.refresh_registry_lookup(code, force=True))
+        zpl_layout.addWidget(self.registry_panel)
 
         self.zpl_textedit = CustomTextEdit()
         self.zpl_textedit.setPlaceholderText("Ingrese el ZPL aquí...")
@@ -640,8 +770,32 @@ class MainWindow(QWidget):
 
         self.carousel = ImageCarousel(self)
         self.relationships_window = ItemRelationshipsWindow(self)
+        self.history_window = SessionHistoryWindow(self)
 
-        self.setLayout(main_layout)
+        # F-TAGGER-POT — Estado del sistema (salud + bitácora) y franja
+        # inferior siempre visible con el semáforo y los indicadores.
+        self.health_window = HealthWindow(install_log_buffer(), self)
+        self.health_window.selftest_requested.connect(self.run_health_check)
+        self.dashboard_strip = DashboardStrip()
+        self.dashboard_strip.diagnostics_requested.connect(lambda: self.health_window.toggle())
+
+        # F-TAGGER-POT — utilidades: reimpresión desde el historial, pendientes
+        # del registro, búsqueda global y atajos documentados.
+        self.history_window.reprint_requested.connect(self.load_zpl_for_reprint)
+        self.pending_window = PendingRowsWindow(self)
+        self.pending_window.refresh_requested.connect(self.refresh_pending_rows)
+        self.pending_window.code_activated.connect(self.open_code_from_tool)
+        self.search_window = GlobalSearchWindow(self)
+        self.search_window.search_requested.connect(self.run_global_search)
+        self.search_window.code_activated.connect(self.open_code_from_tool)
+        self.shortcuts_dialog = ShortcutsDialog(self)
+        self._last_print = None  # {"zpl", "copies"} de la última impresión lanzada
+
+        outer_layout = QVBoxLayout()
+        outer_layout.setContentsMargins(9, 9, 9, 9)
+        outer_layout.addLayout(main_layout, stretch=1)
+        outer_layout.addWidget(self.dashboard_strip)
+        self.setLayout(outer_layout)
 
         # Instancias QMediaPlayer para reproducir mp3
         self.open_sound_player = QMediaPlayer()
@@ -659,6 +813,7 @@ class MainWindow(QWidget):
         self.carousel.hide_carousel()
         self.relationships_window.hide_relationships()
         self.labelViewer.clear_preview()
+        self.item_info_panel.clear()
         if include_zpl_textedit:
             self.zpl_textedit.clear()
         if include_search_bar:
@@ -695,6 +850,10 @@ class MainWindow(QWidget):
         }
 
         self.reset_all(False)
+
+        # F-FULL-OPS — en paralelo a la ficha, consulta el registro Full si el
+        # texto tiene formato de inventory_id (la búsqueda por _id no aplica).
+        self.refresh_registry_lookup(search_text)
 
         # 1) Muestra overlay + spinner
         self.show_loading_overlay()
@@ -967,6 +1126,10 @@ class MainWindow(QWidget):
         if not item:
             return
 
+        # F-FULL-OPS — panel de datos de la publicación (título completo,
+        # estado, variante, relaciones y ubicaciones formateadas).
+        self.item_info_panel.set_item(item, self.current_scan_code)
+
         if "pictures" in item:
             image_urls = [picture["url"] for picture in item.get("pictures", [])]
             if image_urls:
@@ -1070,6 +1233,9 @@ class MainWindow(QWidget):
             # Falta ubicar cuando viene previsamente de un execute_search, y cuando entra unicamente a validate_and_update (Por modificar directamente el ZPL)
             self.reset_all(True, False)
 
+            # F-FULL-OPS — el ZPL pegado también consulta el registro Full.
+            self.refresh_registry_lookup(inventory_id)
+
             # Muestra overlay + spinner antes de iniciar el worker
             self.show_loading_overlay()
 
@@ -1170,6 +1336,8 @@ class MainWindow(QWidget):
             self.selected_printer_name = name
             self.settings.setValue("printer_name", self.printer_selector.currentText())
             self.clear_focus()
+            # La impresora elegida cambia el resultado del panel de salud.
+            QTimer.singleShot(300, self.run_health_check)
 
     def on_label_size_changed(self, index):
         zpl_text = self.zpl_textedit.toPlainText().strip().strip('"')
@@ -1208,6 +1376,20 @@ class MainWindow(QWidget):
         Maneja eventos de teclado para quitar el foco y otros controles.
         Solo se activarán los atajos si el foco no está en un QTextEdit o en un QLineEdit (con excepción de Up/Down).
         """
+        # Con un diálogo modal activo (cartón del registro, QMessageBox, etc.)
+        # los atajos globales NO deben tocar la ventana principal: Space
+        # pausaría la impresión y Up/Down moverían las copias mientras el
+        # usuario captura en el diálogo.
+        if QApplication.activeModalWidget() is not None:
+            return False
+
+        # Ventanas de consulta (diagnóstico, pendientes, búsqueda): ahí Space,
+        # flechas y Delete son navegación normal — jamás pausan ni detienen la
+        # impresión. Se marcan con `exempt_global_shortcuts = True`.
+        active_window = QApplication.activeWindow()
+        if active_window is not None and active_window is not self and getattr(active_window, "exempt_global_shortcuts", False):
+            return False
+
         focused_widget = QApplication.focusWidget()  # Obtener el widget actualmente enfocado
 
         key = event.key()
@@ -1410,9 +1592,44 @@ class MainWindow(QWidget):
         if not self.print_thread.isRunning():
             self.print_thread.start()
 
+        # F-TAGGER-POT — reimpresión rápida: recuerda lo último lanzado.
+        self._last_print = {"zpl": zpl_text, "copies": copies}
+
+        # F-TAGGER-POT — arranca el conteo del trabajo: el hilo de impresión
+        # reporta restantes y la diferencia alimenta los indicadores.
+        self._job_prev_remaining = copies
+        code_for_metrics = str(self.extract_barcode(zpl_text) or "").strip().upper()
+        if self.current_lookup is not None and self.current_lookup.ok and self.current_lookup.inventory_id == code_for_metrics:
+            self._job_registry = (self.current_lookup.registry_id, self.current_lookup.registry_name)
+        else:
+            self._job_registry = (None, None)
+
+        # F-FULL-OPS — historial + registro Full. Diferido con singleShot para
+        # que la impresión arranque YA: el diálogo de cartón jamás la retrasa.
+        self._register_print_job(copies, zpl_text)
+
     def update_status(self, message):
         if self.print_thread and self.print_thread.isRunning():
             self.count_label.setText(message)
+        self._record_printed_progress(message)
+
+    def _record_printed_progress(self, remaining_text):
+        """F-TAGGER-POT — cada tick del hilo de impresión trae las etiquetas
+        RESTANTES: la diferencia contra el tick anterior son etiquetas que ya
+        salieron y alimentan los contadores (sesión/hoy/ritmo/registro)."""
+        try:
+            remaining = int(str(remaining_text).strip())
+        except (TypeError, ValueError):
+            return
+        if self._job_prev_remaining is None:
+            self._job_prev_remaining = remaining
+            return
+        delta = self._job_prev_remaining - remaining
+        self._job_prev_remaining = remaining
+        if delta > 0:
+            registry_id, registry_name = self._job_registry
+            self.activity.record(delta, registry_id, registry_name)
+            self.refresh_dashboard_metrics()
 
     def printing_finished(self):
         # Una vez finalizado el proceso de impresión, vuelve a habilitar el botón
@@ -1429,6 +1646,323 @@ class MainWindow(QWidget):
             self.print_thread.stopped = False
         self.set_status_message("Impresión completada... ", duration=10, countdown=True)
         self.copies_entry.setValue("0")
+
+    # ==================================================================
+    # F-TAGGER-POT — Diagnóstico (self-test + chequeo periódico)
+    # ==================================================================
+
+    def run_health_check(self):
+        """Lanza el chequeo de salud en el pool (nunca en el hilo de UI)."""
+        if self._health_in_flight:
+            return
+        self._health_in_flight = True
+        import socket
+
+        device_auth = self.api.interceptor.device_auth
+        api_key = self.api.interceptor.api_key or device_auth.settings.value("device_api_key", None)
+        device_line = f"{socket.gethostname()} · {'dispositivo enrolado' if api_key else 'dispositivo SIN enrolar'}"
+        worker = HealthCheckWorker(
+            self.api.interceptor.base_url,
+            str(api_key) if api_key else None,
+            self.selected_printer_name,
+            self.labeled_dispatcher.pending_count(),
+            APP_VERSION,
+            device_line,
+        )
+        worker.signals.finished.connect(self.handle_health_report)
+        self.threadpool.start(worker)
+
+    def handle_health_report(self, report):
+        self._health_in_flight = False
+        self.dashboard_strip.set_report(report)
+        self.health_window.set_report(report)
+        if self._selftest_pending:
+            self._selftest_pending = False
+            problems = report.problems
+            if problems:
+                self.set_status_message(
+                    f"Self-test: {len(problems)} punto{'s' if len(problems) != 1 else ''} por revisar — abre el diagnóstico (Ctrl+D).",
+                    duration=10,
+                    color="#B26A00",
+                )
+
+    # ==================================================================
+    # F-TAGGER-POT — Utilidades (reimpresión, pendientes, búsqueda global)
+    # ==================================================================
+
+    def reprint_last(self):
+        """Ctrl+R: vuelve a imprimir lo último lanzado, sin re-escanear."""
+        if not self._last_print or not self._last_print.get("zpl"):
+            self.set_status_message("Aún no hay nada impreso en esta sesión.", duration=5, color="#B26A00")
+            return
+        if self.print_thread is not None and self.print_thread.isRunning():
+            self.set_status_message("Espera a que termine la impresión en curso.", duration=5, color="#B26A00")
+            return
+        self.updating_zpl_by_api = True
+        self.zpl_textedit.setPlainText(self._last_print["zpl"])
+        self.copies_entry.setValue(str(self._last_print["copies"]))
+        self.set_status_message("Reimprimiendo la última etiqueta…", duration=3, color="#28A745")
+        self.start_printing()
+
+    def load_zpl_for_reprint(self, zpl, copies):
+        """Doble clic en el historial: recarga esa etiqueta LISTA para imprimir
+        (sin arrancar sola — el operador revisa y presiona Iniciar Impresión)."""
+        if self.print_thread is not None and self.print_thread.isRunning():
+            self.set_status_message("Espera a que termine la impresión en curso.", duration=5, color="#B26A00")
+            return
+        self.updating_zpl_by_api = True
+        self.zpl_textedit.setPlainText(zpl)
+        if copies:
+            self.copies_entry.setValue(str(copies))
+        code = self.extract_barcode(zpl)
+        if code:
+            self.refresh_registry_lookup(code)
+        self.raise_()
+        self.activateWindow()
+        self.set_status_message("Etiqueta recargada del historial — revisa y presiona Iniciar Impresión.", duration=6, color="#28A745")
+
+    def open_code_from_tool(self, code):
+        """Desde pendientes o búsqueda global: buscar el código en la principal."""
+        self.search_bar.setText(str(code))
+        self.raise_()
+        self.activateWindow()
+        self.execute_search()
+
+    def refresh_pending_rows(self):
+        self.pending_window.show_loading()
+        worker = ApiCallWorker(self.api.get_full_registry_pending)
+        worker.signals.finished.connect(self.handle_pending_result)
+        self.threadpool.start(worker)
+
+    def handle_pending_result(self, result):
+        status, body = result if isinstance(result, tuple) else (None, None)
+        outcome, registry_name, rows = parse_pending_response(status, body)
+        self.pending_window.set_result(outcome, registry_name, rows)
+
+    def run_global_search(self, query):
+        worker = ApiCallWorker(self.api.search_items, query)
+        worker.signals.finished.connect(self.handle_global_search_result)
+        self.threadpool.start(worker)
+
+    def handle_global_search_result(self, result):
+        status, body = result if isinstance(result, tuple) else (None, None)
+        outcome, items = parse_search_response(status, body)
+        self.search_window.set_result(outcome, items)
+
+    # ==================================================================
+    # F-TAGGER-POT — Indicadores (productividad + progreso del registro)
+    # ==================================================================
+
+    def refresh_dashboard_metrics(self):
+        """Repinta la línea de indicadores de la franja inferior."""
+        self.dashboard_strip.set_metrics_text(format_metrics_line(self.activity))
+        session_in_registry = self.activity.registry_count(self.registry_progress.registry_id) if self.registry_progress else 0
+        text, tooltip = format_registry_line(self.registry_progress, session_in_registry)
+        self.dashboard_strip.set_registry_text(text, tooltip)
+
+    def _apply_registry_progress(self, progress):
+        self.registry_progress = progress
+        self.refresh_dashboard_metrics()
+
+    def poll_registry_summary(self):
+        """Sondea el resumen del registro (contrato propuesto, degradable)."""
+        if self._summary_available is False or self._summary_in_flight:
+            return
+        self._summary_in_flight = True
+        worker = ApiCallWorker(self.api.get_full_registry_summary)
+        worker.signals.finished.connect(self.handle_summary_result)
+        self.threadpool.start(worker)
+
+    def handle_summary_result(self, result):
+        self._summary_in_flight = False
+        status, body = result if isinstance(result, tuple) else (None, None)
+        outcome, progress = parse_summary_response(status, body)
+        if outcome == "ok":
+            self._summary_available = True
+            self._apply_registry_progress(progress)
+        elif outcome == "no_registry":
+            self._summary_available = True
+            self._apply_registry_progress(None)
+        elif outcome == "unavailable":
+            # El API aún no publica el endpoint: dejar de sondear sin ruido.
+            # El progreso seguirá llegando por el totals_cache del labeled.
+            self._summary_available = False
+            self.summary_timer.stop()
+        # "offline": se reintenta en el siguiente ciclo del timer.
+
+    def poll_current_lookup(self):
+        """Refresco silencioso del plan del código en pantalla (sin spinner):
+        otro colaborador pudo surtir, encajar o confirmar la fila entretanto."""
+        if not self.current_scan_code:
+            return
+        if self.current_lookup is None or not self.current_lookup.ok:
+            return  # los errores ya tienen su botón «Reintentar» explícito
+        if QApplication.activeModalWidget() is not None:
+            return  # jamás repintar el plan debajo del diálogo de cartón
+        worker = FullRegistryLookupWorker(self.api, self.current_scan_code)
+        worker.signals.finished.connect(self.handle_registry_lookup)
+        self.threadpool.start(worker)
+
+    # ==================================================================
+    # F-FULL-OPS — Integración con el Registro de envíos Full
+    # ==================================================================
+
+    def focus_search_bar(self):
+        """Ctrl+F: deja la barra lista para escanear/pegar el siguiente código."""
+        self.search_bar.setFocus()
+        self.search_bar.selectAll()
+
+    def refresh_registry_lookup(self, inventory_id, force=False):
+        """Consulta el registro Full abierto para un código (en segundo plano).
+
+        Solo aplica a códigos con formato de inventory_id (AAAA00000); si el
+        mismo código ya tiene lookup exitoso vigente no se repite (salvo force).
+        """
+        code = str(inventory_id or "").strip().upper()
+        if not INVENTORY_ID_RE.match(code):
+            self.current_scan_code = None
+            self.current_lookup = None
+            self.registry_panel.clear()
+            return
+        if not force and self.current_lookup is not None and self.current_lookup.ok and self.current_lookup.inventory_id == code:
+            return
+        self.current_scan_code = code
+        self.current_lookup = None
+        self.registry_panel.show_loading(code)
+        worker = FullRegistryLookupWorker(self.api, code)
+        worker.signals.finished.connect(self.handle_registry_lookup)
+        self.threadpool.start(worker)
+
+    def handle_registry_lookup(self, lookup):
+        """Aterriza el resultado del lookup (ignora respuestas de códigos viejos)."""
+        if lookup.inventory_id != self.current_scan_code:
+            return
+        self.current_lookup = lookup
+        self.registry_panel.set_lookup(lookup)
+
+    def _register_print_job(self, copies, zpl_text):
+        """Anota la impresión en el historial y, si el código está (o puede
+        estar) en el registro Full, ofrece registrar el etiquetado. La
+        impresión ya corre: aquí nada la puede frenar."""
+        code = str(self.extract_barcode(zpl_text) or "").strip().upper()
+        title = self.item_info_panel.title_label.text() or None
+        history_id = self.history_window.add_entry(code or None, title, copies, zpl=zpl_text)
+        if not INVENTORY_ID_RE.match(code):
+            self.history_window.set_registry_status(history_id, "No aplica (código sin formato Full)", "#888888")
+            return
+        # Diferido: el diálogo se abre con la impresión ya andando.
+        QTimer.singleShot(0, lambda: self._offer_registry_labeled(history_id, code, copies))
+
+    def _offer_registry_labeled(self, history_id, inventory_id, copies):
+        lookup = self.current_lookup if (self.current_lookup and self.current_lookup.inventory_id == inventory_id) else None
+        row = None
+        if lookup and lookup.ok:
+            visible_rows = [r for r in lookup.rows if r.state != "removed"]
+            if not visible_rows:
+                self.history_window.set_registry_status(history_id, "Fuera del registro abierto", "#888888")
+                return
+            row = self.registry_panel.selected_row()
+            if row is None or row.inventory_id != inventory_id:
+                row = visible_rows[0]
+        elif lookup and not lookup.ok and not lookup.is_transport_error:
+            # Error definitivo del API (p. ej. no hay registro abierto): nada que registrar.
+            self.history_window.set_registry_status(history_id, lookup.error_msg or "Sin registro abierto", "#888888")
+            return
+        # lookup None o fallo de red → modo sin conexión (fila desconocida): el
+        # diálogo pide cartón/unidades y el envío queda en cola hasta reconectar.
+
+        dialog = CartonDialog(
+            self,
+            lookup if (lookup and lookup.ok) else None,
+            row,
+            inventory_id,
+            copies,
+            operator_name=self._last_operator(),
+            recent_operators=self._recent_operators(),
+        )
+        if dialog.exec_() != QDialog.Accepted:
+            self.history_window.set_registry_status(history_id, "Omitido (solo impresión)", "#888888")
+            return
+
+        operator = dialog.operator_name()
+        self._save_operator(operator)
+        cartons = dialog.cartons()  # None = mantener los cartones ya registrados
+        entry = self.labeled_dispatcher.enqueue(inventory_id, row.id if row else None, cartons, copies, operator or None)
+        self._history_by_dispatch[entry["id"]] = history_id
+        if cartons:
+            self.history_window.set_cartons(history_id, ", ".join(f"{c} ({q} u.)" for c, q in cartons))
+        elif row and row.boxes:
+            self.history_window.set_cartons(history_id, ", ".join(f"{c} ({q} u.)" for c, q in row.boxes))
+        self.history_window.set_registry_status(history_id, "Enviando al registro…", "#B26A00")
+
+    def handle_labeled_queue_changed(self, count):
+        if count > 0:
+            self.queue_label.setText(
+                f"⏳ {count} etiquetado{'s' if count != 1 else ''} en cola — se reenvía{'n' if count != 1 else ''} solo{'s' if count != 1 else ''} al volver la conexión"
+            )
+            self.queue_frame.show()
+            for history_id in self._history_by_dispatch.values():
+                self.history_window.set_registry_status(history_id, "En cola (reintento automático)", "#B26A00")
+        else:
+            self.queue_frame.hide()
+
+    def handle_labeled_delivered(self, entry, body):
+        history_id = self._history_by_dispatch.pop(entry.get("id"), None)
+        if history_id:
+            self.history_window.set_registry_status(history_id, "✓ Registrado en el registro", "#28A745")
+        # F-TAGGER-POT — el labeled trae el totals_cache fresco del registro:
+        # progreso X/Y sin costo extra (aunque el endpoint de resumen no exista).
+        totals = body.get("totals_cache") if isinstance(body, dict) else None
+        if totals:
+            registry_name = self.registry_progress.registry_name if self.registry_progress else None
+            if self.current_lookup is not None and self.current_lookup.ok:
+                registry_name = self.current_lookup.registry_name or registry_name
+            progress = parse_totals_cache({"_id": body.get("_id"), "name": registry_name}, totals)
+            if progress is not None:
+                self._apply_registry_progress(progress)
+        warnings = body.get("warnings") or []
+        message = "Etiquetado registrado en el registro Full."
+        if warnings:
+            message += f" {warnings[0]}"
+        self.set_status_message(message, duration=5, color="#28A745")
+        # La fila cambió de estado: refresca el plan si el código sigue en pantalla.
+        if self.current_scan_code and self.current_scan_code == entry.get("inventory_id"):
+            self.refresh_registry_lookup(self.current_scan_code, force=True)
+
+    def handle_labeled_retry_scheduled(self, entry, message):
+        """Rechazo transitorio (registro en cierre): la entrada sigue en cola —
+        el historial NO se desmarca y el aviso va en ámbar, no en rojo."""
+        history_id = self._history_by_dispatch.get(entry.get("id"))
+        if history_id:
+            self.history_window.set_registry_status(history_id, f"⏳ {message}", "#B26A00")
+        self.set_status_message(f"Registro Full: {message}", duration=8, color="#B26A00")
+
+    def handle_labeled_failed(self, entry, message, permanent):
+        history_id = self._history_by_dispatch.pop(entry.get("id"), None)
+        if history_id:
+            self.history_window.set_registry_status(history_id, f"✗ {message}", "#BD2A2E")
+        self.set_status_message(f"Registro Full: {message}", duration=8, color="#BD2A2E")
+
+    # ------------------ Operador (persistente entre sesiones) ------------------
+
+    def _last_operator(self):
+        return str(self.settings.value("full_registry/operator_name", "") or "")
+
+    def _recent_operators(self):
+        raw = self.settings.value("full_registry/recent_operators", "")
+        try:
+            names = json.loads(str(raw)) if raw else []
+            return [str(n) for n in names if n]
+        except (ValueError, TypeError):
+            return []
+
+    def _save_operator(self, name):
+        name = (name or "").strip()
+        if not name:
+            return
+        self.settings.setValue("full_registry/operator_name", name)
+        recent = [name] + [n for n in self._recent_operators() if n.lower() != name.lower()]
+        self.settings.setValue("full_registry/recent_operators", json.dumps(recent[:10]))
 
     def toggle_emergent_windows(self):
         """

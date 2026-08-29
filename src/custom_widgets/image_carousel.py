@@ -10,15 +10,20 @@ from custom_widgets import HoverZoomWindow
 
 
 class ImageCarousel(QWidget):
+    # Altura total del carrusel (la ventana de relaciones se posiciona debajo
+    # usando esta constante — nada de números mágicos repetidos).
+    CAROUSEL_HEIGHT = 185
+
     def __init__(self, parent):
         super().__init__(parent)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.Window)
         self.setAttribute(Qt.WA_TranslucentBackground)
 
-        # Parámetros personalizables
-        self.THUMB_SIZE = 100  # Tamaño máximo de miniatura (ancho o alto)
+        # Parámetros personalizables (W3 · F-TAGGER: miniaturas y zoom más
+        # grandes — las fotos llegan en alta resolución del API).
+        self.THUMB_SIZE = 120  # Tamaño máximo de miniatura (ancho o alto)
         self.ZOOM_REGION = 65  # Tamaño (en px de la miniatura) del rect mostrado en el thumb
-        self.ZOOM_WINDOW_SIZE = 390  # Tamaño de la ventana de zoom (ancho x alto)
+        self.ZOOM_WINDOW_SIZE = 560  # Tamaño de la ventana de zoom (ancho x alto)
 
         # Estado de visibilidad del carrusel
         self._is_visible = False
@@ -31,6 +36,15 @@ class ImageCarousel(QWidget):
         self.setAutoFillBackground(True)
 
         self.main_layout = QVBoxLayout()
+        self.main_layout.setContentsMargins(9, 4, 9, 6)
+        self.main_layout.setSpacing(2)
+
+        # Contador de imágenes ("8 imágenes" / "3 de 8" al pasar el mouse).
+        self.counter_label = QLabel()
+        self.counter_label.setStyleSheet("color: #EAEAEA; background-color: transparent; font-size: 9pt;")
+        self.counter_label.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
+        self.main_layout.addWidget(self.counter_label)
+
         self.image_layout = QHBoxLayout()
 
         # self.image_layout.setContentsMargins(15, 0, 15, 0)  # Padding around the entire layout
@@ -39,7 +53,13 @@ class ImageCarousel(QWidget):
         self.main_layout.addLayout(self.image_layout)
         self.setLayout(self.main_layout)
 
-        self.setFixedHeight(150)
+        self.setFixedHeight(self.CAROUSEL_HEIGHT)
+
+        # Fondo inicial transparente: paintEvent puede correr ANTES de
+        # _configure_geometry (p. ej. show() directo en tests) y truena si el
+        # atributo no existe — mismo patrón que ItemRelationshipsWindow.
+        self.background_color = QColor(0, 0, 0, 0)
+
         self.network_manager = QNetworkAccessManager(self)
         self.images = []
         self.original_images = {}  # Store the original images
@@ -78,7 +98,7 @@ class ImageCarousel(QWidget):
             x=parent_geometry.x(),
             y=parent_geometry.y() + parent_geometry.height(),  # Se posiciona justo debajo de la ventana principal
             width=parent_geometry.width(),  # Ajusta el ancho al de la ventana principal
-            height=150,  # Altura fija del carrusel
+            height=self.CAROUSEL_HEIGHT,  # Altura fija del carrusel
             background_color="#000000",  # Fondo negro
             opacity=0.8,  # 80% de opacidad
         )
@@ -87,6 +107,7 @@ class ImageCarousel(QWidget):
         """Agrega imágenes al carrusel, creando QLabels con placeholders y spinner."""
         self.clear_images()
         self.images = images
+        self._update_counter()
 
         for img_url in images:
             label = QLabel()
@@ -210,9 +231,28 @@ class ImageCarousel(QWidget):
     def configure_label_for_zoom(self, label, img_url):
         """Configura el hover y el mouseMove si quieres zoom."""
         label.setMouseTracking(True)
-        label.enterEvent = lambda event, lbl=label: self.show_zoom_window(event, lbl, img_url)
-        label.leaveEvent = lambda event, lbl=label: self.clear_grid_and_hide_zoom(lbl)
+        label.enterEvent = lambda event, lbl=label: self._on_thumb_enter(event, lbl, img_url)
+        label.leaveEvent = lambda event, lbl=label: self._on_thumb_leave(lbl)
         label.mouseMoveEvent = lambda event, lbl=label: self.update_zoom_position(event, lbl, img_url)
+
+    def _on_thumb_enter(self, event, label, img_url):
+        self._update_counter(hovered_url=img_url)
+        self.show_zoom_window(event, label, img_url)
+
+    def _on_thumb_leave(self, label):
+        self._update_counter()
+        self.clear_grid_and_hide_zoom(label)
+
+    def _update_counter(self, hovered_url=None):
+        """Refresca el contador: total de imágenes o posición al pasar el mouse."""
+        total = len(self.images)
+        if not total:
+            self.counter_label.setText("")
+            return
+        if hovered_url and hovered_url in self.images:
+            self.counter_label.setText(f"Imagen {self.images.index(hovered_url) + 1} de {total}")
+        else:
+            self.counter_label.setText(f"{total} {'imagen' if total == 1 else 'imágenes'}")
 
     def retry_or_fail(self, url, label, spinner, attempt, fail_text):
         """

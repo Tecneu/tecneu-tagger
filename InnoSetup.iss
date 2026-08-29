@@ -6,7 +6,7 @@
 ; entre máquinas (antes estaban fijas a C:\Users\Jonathan\... y rompían en otra PC).
 
 #define MyAppName "Tecneu Tagger"
-#define MyAppVersion "1.2"
+#define MyAppVersion "1.3"
 #define MyAppPublisher "Tecneu Technology, SA de CV"
 #define MyAppURL "https://www.tecneu.com/"
 #define MyAppExeName "main.exe"
