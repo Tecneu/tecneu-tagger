@@ -183,8 +183,86 @@ entorno nuevas: siguen siendo solo `PROVISION_KEY` y `API_BASE_URL`.
 | --- | --- |
 | `Ctrl+F` | Foco a la barra de búsqueda (listo para escanear) |
 | `Ctrl+J` | Historial de impresiones de la sesión |
+| `Ctrl+D` | Estado del sistema (salud + bitácora) |
+| `Ctrl+R` | Reimprimir lo último impreso |
+| `Ctrl+P` | Pendientes del registro Full abierto |
+| `Ctrl+B` | Buscar publicaciones (búsqueda global) |
 | `Ctrl+H` | Mostrar/ocultar carrusel y relaciones |
 | `Ctrl+G` | Quitar foco |
+| `F1` | Atajos de teclado (referencia en la UI) |
+
+---
+
+## 🩺 Diagnóstico, indicadores y utilidades (F-TAGGER-POT)
+
+### Franja inferior (siempre visible)
+
+Al pie de la ventana vive una franja con dos líneas: el **semáforo de salud**
+(resultado del último self-test) y los **indicadores de productividad**. Clic
+en la franja (o `Ctrl+D`) abre el **Estado del sistema**.
+
+### Estado del sistema (`Ctrl+D`)
+
+- **Salud**: conexión con el API (latencia real), credencial del dispositivo
+  (auth + scope del registro Full validados con una sonda al lookup),
+  impresora (existencia, fuera-de-línea y **cola ZPL atorada** vía trabajos de
+  Windows), etiquetados pendientes por enviar y versión de la app. El
+  self-test corre al arrancar (si algo falla se avisa en el status) y se
+  repite solo cada minuto; también se puede re-ejecutar con un botón.
+- **Bitácora**: visor en vivo de los últimos ~3000 eventos internos con
+  filtro por nivel, exportación a `.txt` y acceso directo a la carpeta
+  `Documents/LogTTagger`. Las **excepciones no manejadas** (hilo principal,
+  slots de Qt e hilos de trabajo) se capturan y quedan en la bitácora
+  persistente en vez de matar la app; además se intenta un reporte
+  fire-and-forget al API (contrato propuesto, degradable).
+
+### Indicadores
+
+- **Etiquetas impresas** por sesión / hoy / última hora + **ritmo proyectado**
+  (ventana de 20 min). El conteo es por tick REAL del hilo de impresión (lo
+  que salió, no lo que se pidió) y los eventos persisten 48 h en QSettings:
+  «Hoy» sobrevive reinicios.
+- **Progreso del registro Full abierto** (X/Y filas etiquetadas+encajadas y
+  unidades): se alimenta del `totals_cache` que ya devuelve el POST labeled
+  y, cuando el API publique el endpoint de resumen (ver contratos), de un
+  sondeo ligero cada minuto.
+- El **plan del código en pantalla se refresca solo** cada minuto (sin
+  spinner): si otro colaborador surte/encaja/confirma la fila, el panel lo
+  refleja conservando la fila que el operador eligió.
+
+### Utilidades
+
+- **Reimpresión rápida**: `Ctrl+R` relanza lo último impreso; doble clic en
+  un renglón del historial (`Ctrl+J`) recarga esa etiqueta lista para
+  imprimir. Ambas pasan por el flujo normal (diálogo de cartón incluido).
+- **Pendientes del registro** (`Ctrl+P`): las filas del envío abierto que aún
+  no se etiquetan, con filtro; doble clic busca el código y lo deja listo.
+- **Búsqueda global** (`Ctrl+B`): por título / SKU / código cuando la
+  etiqueta física no está a la mano.
+- **Export CSV** de la actividad de la sesión (botón en el historial) y de la
+  bitácora (botón en el Estado del sistema).
+- En estas ventanas de consulta los atajos globales quedan suspendidos:
+  `Espacio`/`Supr` ya no pausan ni detienen la impresión mientras navegas.
+
+### Contratos PROPUESTOS al API (aún sin implementar en el servidor)
+
+El cliente ya los consume con **degradación silenciosa** (si la ruta no
+existe lo explica o deja de sondear — nada truena):
+
+1. `GET /mercadolibre/full-registries/service/summary` — scope
+   `full_registry.read`. 200 `{registry: {_id, name, status}, totals_cache}`;
+   404 `{err: {code: 'NO_OPEN_REGISTRY'}}`. Progreso X/Y sin cargar filas.
+2. `GET /mercadolibre/full-registries/service/pending?limit=200` — scope
+   `full_registry.read`. 200 `{registry, rows: [...], totals_cache}` con las
+   filas del registro abierto en `state ∈ {pending, picked, boxed}` y
+   `labeled.prints` en 0 (forma de fila = la del lookup), orden por
+   `position`; 404 `NO_OPEN_REGISTRY`.
+3. `GET /mercadolibre/items/service/search?q=&limit=20` — scope
+   `mercadolibre.items.read`. 200 `{items: [{inventory_id, title, status,
+   sku, variation_label}]}` buscando por título/SKU/inventory_id.
+4. `POST /service/app-errors` — cualquier API key de servicio válida. Body
+   `{app, version, device_id, hostname, context, stack, occurred_at}` → 201.
+   Reporte de crashes de la flota (máx. 5 por sesión desde el cliente).
 
 ### Smoke real contra dev
 
@@ -265,21 +343,28 @@ Las máquinas enroladas aparecen en el Admin Portal → **Tecneu → Flota / Dis
 
 ```
 src/
-  main.py                 # entry point (QApplication + MainWindow)
-  config.py               # carga env (.env.development | .env.production.enc), rutas, constantes
+  main.py                 # entry point (QApplication + MainWindow + captura de crashes)
+  config.py               # carga env (.env.development | .env.production.enc), rutas, constantes, APP_VERSION
   device_auth.py          # enrolamiento + API key de dispositivo (QSettings)
   encrypt_env.py          # encripta env/.env.production -> .enc
-  full_registry.py        # F-FULL-OPS: parseo del lookup + cola de labeled con reintentos
+  full_registry.py        # F-FULL-OPS: parseo del lookup/pendientes + cola de labeled con reintentos
+  diagnostics.py          # F-TAGGER-POT: bitácora en memoria, crash capture, chequeos de salud
+  metrics.py              # F-TAGGER-POT: contadores de productividad + progreso del registro
   api/
     http_interceptor.py   # cliente HTTP con X-API-Key (+ re-enrolar en 401/403, con cooldown)
-    endpoints.py          # GET /mercadolibre/items/{id} + lookup/labeled del registro Full
+    endpoints.py          # items + lookup/labeled del registro Full + contratos propuestos
   ui/                     # ventana principal y widgets
     full_registry_panel.py    # franja del registro (plan, selector de fila, chips de cartón)
     carton_dialog.py          # diálogo de cartón al imprimir (multi-caja + operador)
     item_info_panel.py        # datos de la publicación (título, estado, variante, ubicaciones)
-    session_history_window.py # historial de impresiones de la sesión (Ctrl+J)
-  workers/                # tareas en segundo plano (búsqueda / ZPL / lookup del registro)
-  utils/, custom_widgets/ # helpers de UI
+    session_history_window.py # historial de la sesión (Ctrl+J) + reimpresión + export CSV
+    dashboard_strip.py        # franja inferior: semáforo de salud + indicadores
+    health_window.py          # Estado del sistema (Ctrl+D): salud + bitácora
+    pending_rows_window.py    # pendientes del registro Full (Ctrl+P)
+    global_search_window.py   # búsqueda global de publicaciones (Ctrl+B)
+    shortcuts_dialog.py       # atajos de teclado (F1)
+  workers/                # tareas en segundo plano (búsqueda / ZPL / lookup / salud / API genérico)
+  utils/, custom_widgets/ # helpers de UI (printer_health, export CSV, overlays)
 env/                      # .env.* (gitignored) — PROVISION_KEY, API_BASE_URL
 assets/, hooks/, tests/   # tests: pytest + smoke_dev_full_registry.py (manual, dev real)
 main.spec, InnoSetup.iss  # build del .exe / instalador
