@@ -77,6 +77,51 @@ class APIEndpoints:
         )
         return _to_registry_response(response)
 
+    # ------------------------------------------------------------------
+    # F-TAGGER-POT — contratos PROPUESTOS al API (el cliente degrada solo
+    # mientras el servidor no los publique; ver README «Contratos propuestos»)
+    # ------------------------------------------------------------------
+
+    def get_full_registry_summary(self) -> RegistryResponse:
+        """Resumen del registro Full abierto (progreso X de Y, sin filas).
+
+        PROPUESTO: GET /mercadolibre/full-registries/service/summary (scope
+        `full_registry.read`) → 200 {registry: {_id, name, status},
+        totals_cache} | 404 NO_OPEN_REGISTRY. Mientras no exista, el cliente
+        lo detecta y deja de sondear (metrics.parse_summary_response).
+        """
+        response = self.interceptor.request("GET", "/mercadolibre/full-registries/service/summary")
+        return _to_registry_response(response)
+
+    def get_full_registry_pending(self, limit: int = 200) -> RegistryResponse:
+        """Filas del registro abierto que aún NO se etiquetan (precarga de cola).
+
+        PROPUESTO: GET /mercadolibre/full-registries/service/pending (scope
+        `full_registry.read`) → 200 {registry, rows: [fila ligera], totals_cache}
+        con state ∈ {pending, picked, boxed} y labeled.prints en 0, orden por
+        position. 404 NO_OPEN_REGISTRY si no hay envío abierto.
+        """
+        response = self.interceptor.request(
+            "GET",
+            "/mercadolibre/full-registries/service/pending",
+            params={"limit": limit},
+        )
+        return _to_registry_response(response)
+
+    def search_items(self, query: str, limit: int = 20) -> RegistryResponse:
+        """Búsqueda global de publicaciones por título / SKU / código.
+
+        PROPUESTO: GET /mercadolibre/items/service/search (scope
+        `mercadolibre.items.read`) → 200 {items: [{inventory_id, title,
+        status, sku, variation_label}]}. Degradable si aún no existe.
+        """
+        response = self.interceptor.request(
+            "GET",
+            "/mercadolibre/items/service/search",
+            params={"q": query, "limit": limit},
+        )
+        return _to_registry_response(response)
+
     # def create_item(self, data):
     #     """Example of a POST request to create a new item.
     #

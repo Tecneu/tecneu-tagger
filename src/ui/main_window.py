@@ -35,8 +35,10 @@ from custom_widgets import ImageCarousel
 from diagnostics import install_log_buffer
 from font_config import FontManager
 from full_registry import INVENTORY_ID_RE, LabeledDispatcher
+from metrics import ActivityTracker, format_metrics_line, format_registry_line, parse_summary_response, parse_totals_cache
 from print_thread import PrintThread
 from utils import GlobalKeyEventFilter, OverlayMessage, list_printers_to_json, show_message_overlay
+from workers.api_call_worker import ApiCallWorker
 from workers.full_registry_lookup_worker import FullRegistryLookupWorker
 from workers.health_check_worker import HealthCheckWorker
 from workers.search_by_zpl_worker import ZplWorker
@@ -173,6 +175,28 @@ class MainWindow(QWidget):
         self.health_timer.timeout.connect(self.run_health_check)
         self.health_timer.start()
         QTimer.singleShot(800, self.run_health_check)
+
+        # F-TAGGER-POT — indicadores de productividad y progreso del registro.
+        self.activity = ActivityTracker(settings=self.settings)
+        self.registry_progress = None  # RegistryProgress vigente (o None)
+        self._job_prev_remaining = None  # etiquetas restantes del trabajo en curso
+        self._job_registry = (None, None)  # (registry_id, nombre) del trabajo en curso
+        # Sondeo del resumen del registro (contrato propuesto): si el API aún
+        # no lo publica, el primer intento lo detecta y el timer se apaga solo.
+        self._summary_available = None  # None = sin probar, True/False tras el primer intento
+        self._summary_in_flight = False
+        self.summary_timer = QTimer(self)
+        self.summary_timer.setInterval(60_000)
+        self.summary_timer.timeout.connect(self.poll_registry_summary)
+        self.summary_timer.start()
+        QTimer.singleShot(2_000, self.poll_registry_summary)
+        # Refresco silencioso del lookup del código en pantalla (otro
+        # colaborador pudo surtir/confirmar la fila mientras tanto).
+        self.lookup_poll_timer = QTimer(self)
+        self.lookup_poll_timer.setInterval(60_000)
+        self.lookup_poll_timer.timeout.connect(self.poll_current_lookup)
+        self.lookup_poll_timer.start()
+        self.refresh_dashboard_metrics()
 
         # F-FULL-OPS — cola de envío del etiquetado al registro (con reintentos;
         # persiste en QSettings: lo pendiente sobrevive reinicios de la app).
@@ -1533,6 +1557,15 @@ class MainWindow(QWidget):
         if not self.print_thread.isRunning():
             self.print_thread.start()
 
+        # F-TAGGER-POT — arranca el conteo del trabajo: el hilo de impresión
+        # reporta restantes y la diferencia alimenta los indicadores.
+        self._job_prev_remaining = copies
+        code_for_metrics = str(self.extract_barcode(zpl_text) or "").strip().upper()
+        if self.current_lookup is not None and self.current_lookup.ok and self.current_lookup.inventory_id == code_for_metrics:
+            self._job_registry = (self.current_lookup.registry_id, self.current_lookup.registry_name)
+        else:
+            self._job_registry = (None, None)
+
         # F-FULL-OPS — historial + registro Full. Diferido con singleShot para
         # que la impresión arranque YA: el diálogo de cartón jamás la retrasa.
         self._register_print_job(copies, zpl_text)
@@ -1540,6 +1573,25 @@ class MainWindow(QWidget):
     def update_status(self, message):
         if self.print_thread and self.print_thread.isRunning():
             self.count_label.setText(message)
+        self._record_printed_progress(message)
+
+    def _record_printed_progress(self, remaining_text):
+        """F-TAGGER-POT — cada tick del hilo de impresión trae las etiquetas
+        RESTANTES: la diferencia contra el tick anterior son etiquetas que ya
+        salieron y alimentan los contadores (sesión/hoy/ritmo/registro)."""
+        try:
+            remaining = int(str(remaining_text).strip())
+        except (TypeError, ValueError):
+            return
+        if self._job_prev_remaining is None:
+            self._job_prev_remaining = remaining
+            return
+        delta = self._job_prev_remaining - remaining
+        self._job_prev_remaining = remaining
+        if delta > 0:
+            registry_id, registry_name = self._job_registry
+            self.activity.record(delta, registry_id, registry_name)
+            self.refresh_dashboard_metrics()
 
     def printing_finished(self):
         # Una vez finalizado el proceso de impresión, vuelve a habilitar el botón
@@ -1595,6 +1647,60 @@ class MainWindow(QWidget):
                     duration=10,
                     color="#B26A00",
                 )
+
+    # ==================================================================
+    # F-TAGGER-POT — Indicadores (productividad + progreso del registro)
+    # ==================================================================
+
+    def refresh_dashboard_metrics(self):
+        """Repinta la línea de indicadores de la franja inferior."""
+        self.dashboard_strip.set_metrics_text(format_metrics_line(self.activity))
+        session_in_registry = self.activity.registry_count(self.registry_progress.registry_id) if self.registry_progress else 0
+        text, tooltip = format_registry_line(self.registry_progress, session_in_registry)
+        self.dashboard_strip.set_registry_text(text, tooltip)
+
+    def _apply_registry_progress(self, progress):
+        self.registry_progress = progress
+        self.refresh_dashboard_metrics()
+
+    def poll_registry_summary(self):
+        """Sondea el resumen del registro (contrato propuesto, degradable)."""
+        if self._summary_available is False or self._summary_in_flight:
+            return
+        self._summary_in_flight = True
+        worker = ApiCallWorker(self.api.get_full_registry_summary)
+        worker.signals.finished.connect(self.handle_summary_result)
+        self.threadpool.start(worker)
+
+    def handle_summary_result(self, result):
+        self._summary_in_flight = False
+        status, body = result if isinstance(result, tuple) else (None, None)
+        outcome, progress = parse_summary_response(status, body)
+        if outcome == "ok":
+            self._summary_available = True
+            self._apply_registry_progress(progress)
+        elif outcome == "no_registry":
+            self._summary_available = True
+            self._apply_registry_progress(None)
+        elif outcome == "unavailable":
+            # El API aún no publica el endpoint: dejar de sondear sin ruido.
+            # El progreso seguirá llegando por el totals_cache del labeled.
+            self._summary_available = False
+            self.summary_timer.stop()
+        # "offline": se reintenta en el siguiente ciclo del timer.
+
+    def poll_current_lookup(self):
+        """Refresco silencioso del plan del código en pantalla (sin spinner):
+        otro colaborador pudo surtir, encajar o confirmar la fila entretanto."""
+        if not self.current_scan_code:
+            return
+        if self.current_lookup is None or not self.current_lookup.ok:
+            return  # los errores ya tienen su botón «Reintentar» explícito
+        if QApplication.activeModalWidget() is not None:
+            return  # jamás repintar el plan debajo del diálogo de cartón
+        worker = FullRegistryLookupWorker(self.api, self.current_scan_code)
+        worker.signals.finished.connect(self.handle_registry_lookup)
+        self.threadpool.start(worker)
 
     # ==================================================================
     # F-FULL-OPS — Integración con el Registro de envíos Full
@@ -1703,6 +1809,16 @@ class MainWindow(QWidget):
         history_id = self._history_by_dispatch.pop(entry.get("id"), None)
         if history_id:
             self.history_window.set_registry_status(history_id, "✓ Registrado en el registro", "#28A745")
+        # F-TAGGER-POT — el labeled trae el totals_cache fresco del registro:
+        # progreso X/Y sin costo extra (aunque el endpoint de resumen no exista).
+        totals = body.get("totals_cache") if isinstance(body, dict) else None
+        if totals:
+            registry_name = self.registry_progress.registry_name if self.registry_progress else None
+            if self.current_lookup is not None and self.current_lookup.ok:
+                registry_name = self.current_lookup.registry_name or registry_name
+            progress = parse_totals_cache({"_id": body.get("_id"), "name": registry_name}, totals)
+            if progress is not None:
+                self._apply_registry_progress(progress)
         warnings = body.get("warnings") or []
         message = "Etiquetado registrado en el registro Full."
         if warnings:

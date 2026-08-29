@@ -131,6 +131,9 @@ class FullRegistryPanel(QFrame):
         return self._lookup
 
     def set_lookup(self, lookup: RegistryLookup):
+        # F-TAGGER-POT — el refresco silencioso (polling) no debe patear la
+        # fila que el operador ya eligió: se conserva por id si sigue viva.
+        previous_row = self.selected_row() if (self._lookup and self._lookup.inventory_id == lookup.inventory_id) else None
         self._lookup = lookup
         self._clear_chips()
         self.retry_button.hide()
@@ -182,8 +185,13 @@ class FullRegistryPanel(QFrame):
             for row in rows:
                 self.row_selector.addItem(f"Fila #{row.position or '?'} · {row.qty_planned} u. · {row.state_label}")
             self.row_selector.blockSignals(False)
-            # Preselección útil: la primera fila donde etiquetar aplica.
+            # Preselección útil: la fila ya elegida si sigue viva; si no, la
+            # primera donde etiquetar aplica.
             default_index = next((i for i, row in enumerate(rows) if row.can_label), 0)
+            if previous_row is not None:
+                kept_index = next((i for i, row in enumerate(rows) if row.id == previous_row.id), None)
+                if kept_index is not None:
+                    default_index = kept_index
             self.row_selector.setCurrentIndex(default_index)
             self.row_selector.show()
 
