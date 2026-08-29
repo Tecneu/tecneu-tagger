@@ -33,6 +33,7 @@ __all__ = [
     "RegistryRow",
     "RegistryLookup",
     "parse_lookup_response",
+    "parse_pending_response",
     "build_labeled_payload",
     "contrast_text_color",
     "LabeledDispatcher",
@@ -226,6 +227,27 @@ def parse_lookup_response(inventory_id: str, status: Optional[int], body: Option
         cartons_in_use=cartons_in_use,
         carton_colors=colors,
     )
+
+
+def parse_pending_response(status: Optional[int], body: Optional[Any]) -> Tuple[str, Optional[str], List[RegistryRow]]:
+    """Interpreta la respuesta del endpoint de PENDIENTES propuesto
+    (F-TAGGER-POT): filas del registro abierto aún sin etiquetar.
+
+    Devuelve (estado, nombre_del_registro, filas):
+      - ("ok", nombre, filas)      → 200 con la forma esperada.
+      - ("no_registry", None, []) → 404 con code NO_OPEN_REGISTRY.
+      - ("offline", None, [])     → fallo de transporte.
+      - ("unavailable", None, []) → el API aún no publica el endpoint.
+    """
+    if status is None:
+        return "offline", None, []
+    if status == 200 and isinstance(body, dict) and isinstance(body.get("registry"), dict) and isinstance(body.get("rows"), list):
+        registry = body.get("registry") or {}
+        rows = [_parse_row(raw) for raw in body.get("rows") or [] if isinstance(raw, dict)]
+        return "ok", registry.get("name"), rows
+    if status == 404 and isinstance(body, dict) and ((body.get("err") or {}).get("code") == "NO_OPEN_REGISTRY"):
+        return "no_registry", None, []
+    return "unavailable", None, []
 
 
 def build_labeled_payload(

@@ -34,7 +34,7 @@ from config import APP_VERSION, BASE_ASSETS_PATH, LABEL_SIZES, MAX_DELAY
 from custom_widgets import ImageCarousel
 from diagnostics import install_log_buffer
 from font_config import FontManager
-from full_registry import INVENTORY_ID_RE, LabeledDispatcher
+from full_registry import INVENTORY_ID_RE, LabeledDispatcher, parse_pending_response
 from metrics import ActivityTracker, format_metrics_line, format_registry_line, parse_summary_response, parse_totals_cache
 from print_thread import PrintThread
 from utils import GlobalKeyEventFilter, OverlayMessage, list_printers_to_json, show_message_overlay
@@ -48,10 +48,13 @@ from .carton_dialog import CartonDialog
 from .custom_widgets import CustomComboBox, CustomSearchBar, CustomTextEdit, SpinBoxWidget, ToggleSwitch, TransparentOverlayFrame
 from .dashboard_strip import DashboardStrip
 from .full_registry_panel import FullRegistryPanel
+from .global_search_window import GlobalSearchWindow, parse_search_response
 from .health_window import HealthWindow
 from .item_info_panel import ItemInfoPanel
 from .item_relationships_window import ItemRelationshipsWindow
+from .pending_rows_window import PendingRowsWindow
 from .session_history_window import SessionHistoryWindow
+from .shortcuts_dialog import ShortcutsDialog
 from .zpl_preview import LabelViewer
 
 user32 = ctypes.windll.user32
@@ -165,6 +168,26 @@ class MainWindow(QWidget):
         self.shortcut_health = QShortcut(QKeySequence("Ctrl+D"), self)
         self.shortcut_health.setContext(Qt.ApplicationShortcut)
         self.shortcut_health.activated.connect(lambda: self.health_window.toggle())
+
+        # Ctrl+R: reimprimir lo último impreso
+        self.shortcut_reprint = QShortcut(QKeySequence("Ctrl+R"), self)
+        self.shortcut_reprint.setContext(Qt.ApplicationShortcut)
+        self.shortcut_reprint.activated.connect(self.reprint_last)
+
+        # Ctrl+P: pendientes del registro Full abierto
+        self.shortcut_pending = QShortcut(QKeySequence("Ctrl+P"), self)
+        self.shortcut_pending.setContext(Qt.ApplicationShortcut)
+        self.shortcut_pending.activated.connect(lambda: self.pending_window.toggle())
+
+        # Ctrl+B: búsqueda global de publicaciones
+        self.shortcut_search_global = QShortcut(QKeySequence("Ctrl+B"), self)
+        self.shortcut_search_global.setContext(Qt.ApplicationShortcut)
+        self.shortcut_search_global.activated.connect(lambda: self.search_window.toggle())
+
+        # F1: atajos de teclado documentados
+        self.shortcut_help = QShortcut(QKeySequence("F1"), self)
+        self.shortcut_help.setContext(Qt.ApplicationShortcut)
+        self.shortcut_help.activated.connect(lambda: self.shortcuts_dialog.toggle())
 
         # F-TAGGER-POT — self-test al arrancar + chequeo periódico ligero.
         # Todo corre en el pool: el hilo de UI y el de impresión no se tocan.
@@ -755,6 +778,18 @@ class MainWindow(QWidget):
         self.health_window.selftest_requested.connect(self.run_health_check)
         self.dashboard_strip = DashboardStrip()
         self.dashboard_strip.diagnostics_requested.connect(lambda: self.health_window.toggle())
+
+        # F-TAGGER-POT — utilidades: reimpresión desde el historial, pendientes
+        # del registro, búsqueda global y atajos documentados.
+        self.history_window.reprint_requested.connect(self.load_zpl_for_reprint)
+        self.pending_window = PendingRowsWindow(self)
+        self.pending_window.refresh_requested.connect(self.refresh_pending_rows)
+        self.pending_window.code_activated.connect(self.open_code_from_tool)
+        self.search_window = GlobalSearchWindow(self)
+        self.search_window.search_requested.connect(self.run_global_search)
+        self.search_window.code_activated.connect(self.open_code_from_tool)
+        self.shortcuts_dialog = ShortcutsDialog(self)
+        self._last_print = None  # {"zpl", "copies"} de la última impresión lanzada
 
         outer_layout = QVBoxLayout()
         outer_layout.setContentsMargins(9, 9, 9, 9)
@@ -1557,6 +1592,9 @@ class MainWindow(QWidget):
         if not self.print_thread.isRunning():
             self.print_thread.start()
 
+        # F-TAGGER-POT — reimpresión rápida: recuerda lo último lanzado.
+        self._last_print = {"zpl": zpl_text, "copies": copies}
+
         # F-TAGGER-POT — arranca el conteo del trabajo: el hilo de impresión
         # reporta restantes y la diferencia alimenta los indicadores.
         self._job_prev_remaining = copies
@@ -1647,6 +1685,69 @@ class MainWindow(QWidget):
                     duration=10,
                     color="#B26A00",
                 )
+
+    # ==================================================================
+    # F-TAGGER-POT — Utilidades (reimpresión, pendientes, búsqueda global)
+    # ==================================================================
+
+    def reprint_last(self):
+        """Ctrl+R: vuelve a imprimir lo último lanzado, sin re-escanear."""
+        if not self._last_print or not self._last_print.get("zpl"):
+            self.set_status_message("Aún no hay nada impreso en esta sesión.", duration=5, color="#B26A00")
+            return
+        if self.print_thread is not None and self.print_thread.isRunning():
+            self.set_status_message("Espera a que termine la impresión en curso.", duration=5, color="#B26A00")
+            return
+        self.updating_zpl_by_api = True
+        self.zpl_textedit.setPlainText(self._last_print["zpl"])
+        self.copies_entry.setValue(str(self._last_print["copies"]))
+        self.set_status_message("Reimprimiendo la última etiqueta…", duration=3, color="#28A745")
+        self.start_printing()
+
+    def load_zpl_for_reprint(self, zpl, copies):
+        """Doble clic en el historial: recarga esa etiqueta LISTA para imprimir
+        (sin arrancar sola — el operador revisa y presiona Iniciar Impresión)."""
+        if self.print_thread is not None and self.print_thread.isRunning():
+            self.set_status_message("Espera a que termine la impresión en curso.", duration=5, color="#B26A00")
+            return
+        self.updating_zpl_by_api = True
+        self.zpl_textedit.setPlainText(zpl)
+        if copies:
+            self.copies_entry.setValue(str(copies))
+        code = self.extract_barcode(zpl)
+        if code:
+            self.refresh_registry_lookup(code)
+        self.raise_()
+        self.activateWindow()
+        self.set_status_message("Etiqueta recargada del historial — revisa y presiona Iniciar Impresión.", duration=6, color="#28A745")
+
+    def open_code_from_tool(self, code):
+        """Desde pendientes o búsqueda global: buscar el código en la principal."""
+        self.search_bar.setText(str(code))
+        self.raise_()
+        self.activateWindow()
+        self.execute_search()
+
+    def refresh_pending_rows(self):
+        self.pending_window.show_loading()
+        worker = ApiCallWorker(self.api.get_full_registry_pending)
+        worker.signals.finished.connect(self.handle_pending_result)
+        self.threadpool.start(worker)
+
+    def handle_pending_result(self, result):
+        status, body = result if isinstance(result, tuple) else (None, None)
+        outcome, registry_name, rows = parse_pending_response(status, body)
+        self.pending_window.set_result(outcome, registry_name, rows)
+
+    def run_global_search(self, query):
+        worker = ApiCallWorker(self.api.search_items, query)
+        worker.signals.finished.connect(self.handle_global_search_result)
+        self.threadpool.start(worker)
+
+    def handle_global_search_result(self, result):
+        status, body = result if isinstance(result, tuple) else (None, None)
+        outcome, items = parse_search_response(status, body)
+        self.search_window.set_result(outcome, items)
 
     # ==================================================================
     # F-TAGGER-POT — Indicadores (productividad + progreso del registro)
@@ -1745,7 +1846,7 @@ class MainWindow(QWidget):
         impresión ya corre: aquí nada la puede frenar."""
         code = str(self.extract_barcode(zpl_text) or "").strip().upper()
         title = self.item_info_panel.title_label.text() or None
-        history_id = self.history_window.add_entry(code or None, title, copies)
+        history_id = self.history_window.add_entry(code or None, title, copies, zpl=zpl_text)
         if not INVENTORY_ID_RE.match(code):
             self.history_window.set_registry_status(history_id, "No aplica (código sin formato Full)", "#888888")
             return
