@@ -244,7 +244,7 @@ en la franja (o `Ctrl+D`) abre el **Estado del sistema**.
 - En estas ventanas de consulta los atajos globales quedan suspendidos:
   `Espacio`/`Supr` ya no pausan ni detienen la impresión mientras navegas.
 
-### Contratos PROPUESTOS al API (aún sin implementar en el servidor)
+### Contratos del API (IMPLEMENTADOS en TecneuAPI el 29/08/2026 — commit 1435a57d)
 
 El cliente ya los consume con **degradación silenciosa** (si la ruta no
 existe lo explica o deja de sondear — nada truena):

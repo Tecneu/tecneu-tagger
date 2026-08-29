@@ -78,7 +78,7 @@ class APIEndpoints:
         return _to_registry_response(response)
 
     # ------------------------------------------------------------------
-    # F-TAGGER-POT — contratos PROPUESTOS al API (el cliente degrada solo
+    # F-TAGGER-POT — contratos del API (implementados 29/08/2026; el cliente degrada solo
     # mientras el servidor no los publique; ver README «Contratos propuestos»)
     # ------------------------------------------------------------------
 
