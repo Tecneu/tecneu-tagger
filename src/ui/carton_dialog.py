@@ -195,7 +195,7 @@ class CartonDialog(QDialog):
         buttons = QDialogButtonBox()
         self.ok_button = buttons.addButton("Registrar en el registro", QDialogButtonBox.AcceptRole)
         skip_button = buttons.addButton("Omitir (solo imprimir)", QDialogButtonBox.RejectRole)
-        skip_button.setToolTip("La impresión sigue; la fila del registro no se toca.")
+        skip_button.setToolTip("La impresión sigue. La fila del registro no se toca.")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)

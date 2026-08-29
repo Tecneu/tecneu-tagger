@@ -233,12 +233,19 @@ def build_labeled_payload(
     cartons: Optional[List[Tuple[int, int]]],
     prints: int,
     operator_name: Optional[str],
+    client_op_id: Optional[str] = None,
 ) -> dict:
     """Payload del POST labeled. `cartons=None` u [] omite los cartones (el API
     conserva los ya registrados en la fila — caso «mantener cajas actuales»).
     Un solo cartón viaja como `{carton, qty}`; varios como `{cartons: [...]}`.
     La suma de qty por cartón DEBE igualar el qty_planned de la fila (regla del
     servidor: encajar menos = surtir parcial primero, la fila se divide sola).
+
+    `client_op_id` es la clave de idempotencia del intento: el uuid de la
+    entrada en cola. El API lo guarda en `labeled.last_op_id`, de modo que un
+    reintento tras timeout —cuyo request original SÍ se aplicó— recibe 200
+    idempotente en vez de duplicar prints y pisar los cartones que otro
+    operador reasignó mientras tanto.
     """
     payload: dict = {"registry_item_id": registry_item_id, "prints": max(0, int(prints))}
     if cartons:
@@ -249,6 +256,8 @@ def build_labeled_payload(
             payload["cartons"] = [{"carton": int(c), "qty": int(q)} for c, q in cartons]
     if operator_name:
         payload["operator_name"] = str(operator_name)[:60]
+    if client_op_id:
+        payload["client_op_id"] = str(client_op_id)
     return payload
 
 
@@ -270,8 +279,26 @@ def contrast_text_color(hex_color: str) -> str:
 
 _SETTINGS_KEY = "full_registry/pending_labeled"
 
+# 409 TRANSITORIO: mientras el asistente de cierre corre, el API congela las
+# filas y rechaza toda transición con este código. NO es un rechazo definitivo
+# —si el cierre se aborta las filas se descongelan— así que la entrada se queda
+# en cola y el ciclo de reintento la vuelve a mandar. Si el cierre sí termina,
+# el siguiente intento recibe el 409 de registro cerrado
+# (REGISTRY_NOT_OPEN / ROW_NOT_IN_OPEN_REGISTRY) y ESE se descarta por la vía
+# permanente de siempre.
+_CLOSING_CODE = "REGISTRY_CLOSING"
+
+# Mensaje al operador mientras el registro está en cierre (la entrada NO se
+# pierde: sigue en cola).
+_CLOSING_MESSAGE = "El envío se está cerrando, se reintentará."
+
 # Códigos de error del API que NO se reintentan (el reintento daría lo mismo):
 # el mensaje se muestra y la entrada sale de la cola.
+#
+# OJO: la permanencia NO puede depender solo del rango 4xx. `REGISTRY_CLOSING`
+# es un 409 transitorio y se excluye explícitamente (ver `_CLOSING_CODE`).
+# Cualquier otro código transitorio que aparezca en el futuro debe excluirse
+# igual, con nombre propio, en vez de confiar en el status.
 _PERMANENT_CODES = {
     "INVALID_STATE",
     "STATE_CHANGED",
@@ -311,11 +338,15 @@ class LabeledDispatcher(QObject):
       queue_changed(int)          → pendientes en cola (badge visible).
       delivered(dict, dict)       → (entrada, body de la respuesta 200).
       failed(dict, str, bool)     → (entrada, mensaje humano, permanente).
+      retry_scheduled(dict, str)  → (entrada, mensaje humano): el API rechazó
+                                    con un código TRANSITORIO y la entrada
+                                    sigue en cola esperando el reintento.
     """
 
     queue_changed = pyqtSignal(int)
     delivered = pyqtSignal(dict, dict)
     failed = pyqtSignal(dict, str, bool)
+    retry_scheduled = pyqtSignal(dict, str)
     _send_finished = pyqtSignal(str, object, object)  # entry_id, status, body
 
     RETRY_INTERVAL_MS = 30_000
@@ -399,7 +430,13 @@ class LabeledDispatcher(QObject):
                 item_id = alive[0].id
                 entry["registry_item_id"] = item_id
             cartons = [(c, q) for c, q in entry.get("cartons") or []] or None
-            payload = build_labeled_payload(item_id, cartons, entry.get("prints") or 0, entry.get("operator_name"))
+            payload = build_labeled_payload(
+                item_id,
+                cartons,
+                entry.get("prints") or 0,
+                entry.get("operator_name"),
+                client_op_id=entry.get("id"),
+            )
             status, body = self.api.post_full_registry_labeled(payload)
             self._send_finished.emit(entry["id"], status, body)
         except Exception as exc:  # jamás matar el pool por una entrada rota
@@ -418,11 +455,17 @@ class LabeledDispatcher(QObject):
 
         if status is None:
             # Fallo de transporte: la entrada se queda en cola y se reintenta.
-            entry["attempts"] = int(entry.get("attempts") or 0) + 1
-            self._persist()
-            self.queue_changed.emit(len(self._pending))
-            if not self._retry_timer.isActive():
-                self._retry_timer.start()
+            self._keep_for_retry(entry)
+            return
+
+        err = (body or {}).get("err") if isinstance(body, dict) else None
+        code = (err or {}).get("code") or f"HTTP_{status}"
+
+        if status != 200 and code == _CLOSING_CODE:
+            # Rechazo TRANSITORIO (asistente de cierre corriendo): la entrada NO
+            # se descarta — el sello `labeled` se perdería para siempre.
+            self._keep_for_retry(entry)
+            self.retry_scheduled.emit(entry, _CLOSING_MESSAGE)
             return
 
         self._pending = [e for e in self._pending if e["id"] != entry_id]
@@ -432,12 +475,18 @@ class LabeledDispatcher(QObject):
         if status == 200 and isinstance(body, dict):
             self.delivered.emit(entry, body)
         else:
-            err = (body or {}).get("err") if isinstance(body, dict) else None
-            code = (err or {}).get("code") or f"HTTP_{status}"
             msg = (err or {}).get("msg") or f"El registro rechazó el etiquetado (error {status})."
             permanent = code in _PERMANENT_CODES or (isinstance(status, int) and 400 <= status < 500) or code in ("AMBIGUOUS_ROW", "INTERNAL")
             self.failed.emit(entry, msg, permanent)
         self.flush()
+
+    def _keep_for_retry(self, entry: dict):
+        """Deja la entrada en cola y garantiza que el ciclo de reintento corra."""
+        entry["attempts"] = int(entry.get("attempts") or 0) + 1
+        self._persist()
+        self.queue_changed.emit(len(self._pending))
+        if not self._retry_timer.isActive():
+            self._retry_timer.start()
 
     # ------------------------------ Persistencia -----------------------------
 

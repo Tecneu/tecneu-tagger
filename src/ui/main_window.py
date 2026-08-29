@@ -161,6 +161,7 @@ class MainWindow(QWidget):
         self.labeled_dispatcher.queue_changed.connect(self.handle_labeled_queue_changed)
         self.labeled_dispatcher.delivered.connect(self.handle_labeled_delivered)
         self.labeled_dispatcher.failed.connect(self.handle_labeled_failed)
+        self.labeled_dispatcher.retry_scheduled.connect(self.handle_labeled_retry_scheduled)
         self.handle_labeled_queue_changed(self.labeled_dispatcher.pending_count())
 
     def apply_new_delay(self):
@@ -1632,6 +1633,14 @@ class MainWindow(QWidget):
         # La fila cambió de estado: refresca el plan si el código sigue en pantalla.
         if self.current_scan_code and self.current_scan_code == entry.get("inventory_id"):
             self.refresh_registry_lookup(self.current_scan_code, force=True)
+
+    def handle_labeled_retry_scheduled(self, entry, message):
+        """Rechazo transitorio (registro en cierre): la entrada sigue en cola —
+        el historial NO se desmarca y el aviso va en ámbar, no en rojo."""
+        history_id = self._history_by_dispatch.get(entry.get("id"))
+        if history_id:
+            self.history_window.set_registry_status(history_id, f"⏳ {message}", "#B26A00")
+        self.set_status_message(f"Registro Full: {message}", duration=8, color="#B26A00")
 
     def handle_labeled_failed(self, entry, message, permanent):
         history_id = self._history_by_dispatch.pop(entry.get("id"), None)

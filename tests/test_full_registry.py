@@ -107,6 +107,11 @@ def test_build_labeled_payload_forms():
     long_name = build_labeled_payload("abc", None, 1, "x" * 100)
     assert len(long_name["operator_name"]) == 60
 
+    # Clave de idempotencia: solo viaja cuando se pasa (nunca vacía).
+    assert "client_op_id" not in single
+    with_op = build_labeled_payload("abc", None, 1, None, client_op_id="op-123")
+    assert with_op["client_op_id"] == "op-123"
+
 
 def test_contrast_text_color():
     assert contrast_text_color("#FFFF00") == "#000000"  # amarillo → texto negro
@@ -145,6 +150,8 @@ def test_dispatcher_delivers_direct_entry(qtbot, temp_settings):
     assert body["item"]["state"] == "boxed"
     assert dispatcher.pending_count() == 0
     assert api.labeled_payloads[0]["carton"] == 7
+    # El uuid de la entrada viaja como clave de idempotencia del intento.
+    assert api.labeled_payloads[0]["client_op_id"] == entry["id"]
     # La cola persistida quedó vacía.
     assert json.loads(str(temp_settings.value("full_registry/pending_labeled"))) == []
 
@@ -168,6 +175,31 @@ def test_dispatcher_permanent_rejection(qtbot, temp_settings):
     entry, message, permanent = blocker.args
     assert permanent is True
     assert "pendiente" in message
+    assert dispatcher.pending_count() == 0
+
+
+def test_dispatcher_keeps_entry_while_registry_is_closing(qtbot, temp_settings):
+    """409 REGISTRY_CLOSING es TRANSITORIO: si el asistente de cierre aborta,
+    las filas se descongelan — la entrada NO puede descartarse o el sello
+    `labeled` se perdería para siempre."""
+    api = _ApiStub(labeled_result=(409, {"err": {"msg": "El envío se está cerrando.", "code": "REGISTRY_CLOSING"}}))
+    dispatcher = LabeledDispatcher(api, settings=temp_settings)
+    with qtbot.waitSignal(dispatcher.retry_scheduled, timeout=5000) as blocker:
+        dispatcher.enqueue("DGLC72884", "66aa00000000000000000002", [(7, 4)], prints=4, operator_name=None)
+    entry, message = blocker.args
+    assert message == "El envío se está cerrando, se reintentará."
+    assert dispatcher.pending_count() == 1  # sigue en cola
+    assert entry["attempts"] == 1
+    persisted = json.loads(str(temp_settings.value("full_registry/pending_labeled")))
+    assert len(persisted) == 1 and persisted[0]["registry_item_id"] == "66aa00000000000000000002"
+
+    # Si el cierre SÍ termina, el reintento recibe el 409/404 definitivo de
+    # registro cerrado y ESE se descarta como permanente.
+    api.labeled_result = (404, {"err": {"msg": "La fila no está en ningún registro abierto.", "code": "ROW_NOT_IN_OPEN_REGISTRY"}})
+    with qtbot.waitSignal(dispatcher.failed, timeout=5000) as blocker:
+        dispatcher.flush()
+    _entry, _message, permanent = blocker.args
+    assert permanent is True
     assert dispatcher.pending_count() == 0
 
 

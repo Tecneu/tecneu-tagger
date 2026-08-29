@@ -150,7 +150,13 @@ Desde **F-FULL-OPS (W3 · F-TAGGER)** la app habla con el módulo nativo
   se reenvía sola cada 30 s y **sobrevive reinicios** de la app (QSettings).
   Los rechazos definitivos del API (fila ya confirmada, registro cerrado,
   fila movida por otro colaborador) se muestran con su mensaje humano y NO se
-  reintentan.
+  reintentan. En cambio, el rechazo por **envío en cierre**
+  (`REGISTRY_CLOSING`, filas congeladas mientras corre el asistente) es
+  transitorio: el aviso dice «El envío se está cerrando, se reintentará» y la
+  entrada **sigue en cola**, porque si el cierre se aborta las filas se
+  descongelan y el etiquetado debe llegar igual. Cada intento viaja con la
+  clave de idempotencia `client_op_id` (el id de la entrada), así que un
+  reintento tras timeout no duplica impresiones ni pisa cartones.
 - **Panel de datos de publicación**: título completo, estado (chip de color),
   variante, resumen de relaciones y ubicaciones formateadas.
 - **Historial de la sesión** (`Ctrl+J`): hora, código, producto, copias,
