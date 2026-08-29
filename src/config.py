@@ -88,6 +88,10 @@ def decrypt_env_file(enc_path: str, password: str) -> str:
 # Define la contraseña utilizada para encriptar.
 ENV_PASSWORD = "O6^A=G9mY0"
 
+# Versión de la app (F-TAGGER-POT). Mantener sincronizada con MyAppVersion de
+# InnoSetup.iss al generar el instalable.
+APP_VERSION = "1.3.0"
+
 # Valor máximo para el delay slider
 MAX_DELAY = 50
 
@@ -139,4 +143,4 @@ LABEL_SIZES = [
     {"title": "5x2.5cm", "value": "5_x_2_5"},
 ]
 
-__all__ = ["MAX_DELAY", "BASE_ASSETS_PATH", "BASE_ENV_PATH", "LABEL_SIZES", "PROVISION_KEY", "API_BASE_URL"]
+__all__ = ["MAX_DELAY", "APP_VERSION", "BASE_ASSETS_PATH", "BASE_ENV_PATH", "LABEL_SIZES", "PROVISION_KEY", "API_BASE_URL", "log_path", "log_dir"]

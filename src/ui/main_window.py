@@ -30,19 +30,23 @@ from PyQt5.QtWidgets import (
 )
 
 from api.endpoints import APIEndpoints
-from config import BASE_ASSETS_PATH, LABEL_SIZES, MAX_DELAY
+from config import APP_VERSION, BASE_ASSETS_PATH, LABEL_SIZES, MAX_DELAY
 from custom_widgets import ImageCarousel
+from diagnostics import install_log_buffer
 from font_config import FontManager
 from full_registry import INVENTORY_ID_RE, LabeledDispatcher
 from print_thread import PrintThread
 from utils import GlobalKeyEventFilter, OverlayMessage, list_printers_to_json, show_message_overlay
 from workers.full_registry_lookup_worker import FullRegistryLookupWorker
+from workers.health_check_worker import HealthCheckWorker
 from workers.search_by_zpl_worker import ZplWorker
 from workers.search_worker import SearchWorker
 
 from .carton_dialog import CartonDialog
 from .custom_widgets import CustomComboBox, CustomSearchBar, CustomTextEdit, SpinBoxWidget, ToggleSwitch, TransparentOverlayFrame
+from .dashboard_strip import DashboardStrip
 from .full_registry_panel import FullRegistryPanel
+from .health_window import HealthWindow
 from .item_info_panel import ItemInfoPanel
 from .item_relationships_window import ItemRelationshipsWindow
 from .session_history_window import SessionHistoryWindow
@@ -154,6 +158,21 @@ class MainWindow(QWidget):
         self.shortcut_history = QShortcut(QKeySequence("Ctrl+J"), self)
         self.shortcut_history.setContext(Qt.ApplicationShortcut)
         self.shortcut_history.activated.connect(lambda: self.history_window.toggle())
+
+        # Ctrl+D: estado del sistema (salud + bitácora)
+        self.shortcut_health = QShortcut(QKeySequence("Ctrl+D"), self)
+        self.shortcut_health.setContext(Qt.ApplicationShortcut)
+        self.shortcut_health.activated.connect(lambda: self.health_window.toggle())
+
+        # F-TAGGER-POT — self-test al arrancar + chequeo periódico ligero.
+        # Todo corre en el pool: el hilo de UI y el de impresión no se tocan.
+        self._health_in_flight = False
+        self._selftest_pending = True  # el PRIMER reporte avisa problemas en el status
+        self.health_timer = QTimer(self)
+        self.health_timer.setInterval(60_000)
+        self.health_timer.timeout.connect(self.run_health_check)
+        self.health_timer.start()
+        QTimer.singleShot(800, self.run_health_check)
 
         # F-FULL-OPS — cola de envío del etiquetado al registro (con reintentos;
         # persiste en QSettings: lo pendiente sobrevive reinicios de la app).
@@ -706,7 +725,18 @@ class MainWindow(QWidget):
         self.relationships_window = ItemRelationshipsWindow(self)
         self.history_window = SessionHistoryWindow(self)
 
-        self.setLayout(main_layout)
+        # F-TAGGER-POT — Estado del sistema (salud + bitácora) y franja
+        # inferior siempre visible con el semáforo y los indicadores.
+        self.health_window = HealthWindow(install_log_buffer(), self)
+        self.health_window.selftest_requested.connect(self.run_health_check)
+        self.dashboard_strip = DashboardStrip()
+        self.dashboard_strip.diagnostics_requested.connect(lambda: self.health_window.toggle())
+
+        outer_layout = QVBoxLayout()
+        outer_layout.setContentsMargins(9, 9, 9, 9)
+        outer_layout.addLayout(main_layout, stretch=1)
+        outer_layout.addWidget(self.dashboard_strip)
+        self.setLayout(outer_layout)
 
         # Instancias QMediaPlayer para reproducir mp3
         self.open_sound_player = QMediaPlayer()
@@ -1247,6 +1277,8 @@ class MainWindow(QWidget):
             self.selected_printer_name = name
             self.settings.setValue("printer_name", self.printer_selector.currentText())
             self.clear_focus()
+            # La impresora elegida cambia el resultado del panel de salud.
+            QTimer.singleShot(300, self.run_health_check)
 
     def on_label_size_changed(self, index):
         zpl_text = self.zpl_textedit.toPlainText().strip().strip('"')
@@ -1290,6 +1322,13 @@ class MainWindow(QWidget):
         # pausaría la impresión y Up/Down moverían las copias mientras el
         # usuario captura en el diálogo.
         if QApplication.activeModalWidget() is not None:
+            return False
+
+        # Ventanas de consulta (diagnóstico, pendientes, búsqueda): ahí Space,
+        # flechas y Delete son navegación normal — jamás pausan ni detienen la
+        # impresión. Se marcan con `exempt_global_shortcuts = True`.
+        active_window = QApplication.activeWindow()
+        if active_window is not None and active_window is not self and getattr(active_window, "exempt_global_shortcuts", False):
             return False
 
         focused_widget = QApplication.focusWidget()  # Obtener el widget actualmente enfocado
@@ -1517,6 +1556,45 @@ class MainWindow(QWidget):
             self.print_thread.stopped = False
         self.set_status_message("Impresión completada... ", duration=10, countdown=True)
         self.copies_entry.setValue("0")
+
+    # ==================================================================
+    # F-TAGGER-POT — Diagnóstico (self-test + chequeo periódico)
+    # ==================================================================
+
+    def run_health_check(self):
+        """Lanza el chequeo de salud en el pool (nunca en el hilo de UI)."""
+        if self._health_in_flight:
+            return
+        self._health_in_flight = True
+        import socket
+
+        device_auth = self.api.interceptor.device_auth
+        api_key = self.api.interceptor.api_key or device_auth.settings.value("device_api_key", None)
+        device_line = f"{socket.gethostname()} · {'dispositivo enrolado' if api_key else 'dispositivo SIN enrolar'}"
+        worker = HealthCheckWorker(
+            self.api.interceptor.base_url,
+            str(api_key) if api_key else None,
+            self.selected_printer_name,
+            self.labeled_dispatcher.pending_count(),
+            APP_VERSION,
+            device_line,
+        )
+        worker.signals.finished.connect(self.handle_health_report)
+        self.threadpool.start(worker)
+
+    def handle_health_report(self, report):
+        self._health_in_flight = False
+        self.dashboard_strip.set_report(report)
+        self.health_window.set_report(report)
+        if self._selftest_pending:
+            self._selftest_pending = False
+            problems = report.problems
+            if problems:
+                self.set_status_message(
+                    f"Self-test: {len(problems)} punto{'s' if len(problems) != 1 else ''} por revisar — abre el diagnóstico (Ctrl+D).",
+                    duration=10,
+                    color="#B26A00",
+                )
 
     # ==================================================================
     # F-FULL-OPS — Integración con el Registro de envíos Full

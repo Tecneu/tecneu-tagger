@@ -5,7 +5,40 @@ import unicodedata
 import win32print
 
 # printer.py
-__all__ = ["list_printers_to_json", "normalize_zpl"]
+__all__ = ["list_printers_to_json", "normalize_zpl", "printer_health"]
+
+
+def printer_health(printer_name):
+    """Estado operativo de una impresora para el panel de salud (F-TAGGER-POT).
+
+    Devuelve un dict puro: {exists, offline, status, jobs, error?}. `jobs` es
+    el número de trabajos en la cola de Windows (una cola ZPL atorada es la
+    causa #1 de «no imprime» con la impresora encendida).
+    """
+    result = {"exists": False, "offline": None, "status": None, "jobs": None}
+    if not printer_name:
+        return result
+    try:
+        printer_handle = win32print.OpenPrinter(printer_name)
+    except Exception as e:
+        result["error"] = str(e)
+        return result
+    try:
+        printer_info = win32print.GetPrinter(printer_handle, 2)
+        result["exists"] = True
+        result["status"] = printer_info.get("Status", 0)
+        result["offline"] = bool(printer_info.get("Attributes", 0) & win32print.PRINTER_ATTRIBUTE_WORK_OFFLINE) or bool(
+            result["status"] & getattr(win32print, "PRINTER_STATUS_OFFLINE", 0x80)
+        )
+        try:
+            result["jobs"] = len(win32print.EnumJobs(printer_handle, 0, 99, 1))
+        except Exception:
+            result["jobs"] = None
+    except Exception as e:
+        result["error"] = str(e)
+    finally:
+        win32print.ClosePrinter(printer_handle)
+    return result
 
 
 @staticmethod
